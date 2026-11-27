@@ -16,3 +16,5 @@ validation/CAMP_results/boxes
 *.png
 *.csv
 *.log
+
+test_data
