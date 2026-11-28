@@ -38,15 +38,17 @@ import warnings
 
 # Respect an explicit user setting while making single-threaded execution the
 # default when this module is imported before NumPy.
-for _thread_setting in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ.setdefault(_thread_setting, "1")
+for _thread_setting in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_thread_setting, '1')
 
 import numpy as np
 import numpy.typing as npt
 
 
-_MAGIC = b"BXOV2\0\0\0"
-_HEADER = struct.Struct("<8sIIIId")
+_MAGIC = b'BXOV2\0\0\0'
+_PRIOR_MAGIC = b'BXOV3\0\0\0'
+_LIKELIHOOD_MAGIC = b'BXOV4\0\0\0'
+_HEADER = struct.Struct('<8sIIIId')
 WeightFunction = Callable[[np.ndarray], npt.ArrayLike]
 
 
@@ -70,8 +72,8 @@ class BoxSet:
 
     def __post_init__(self):
         """Keep all box arrays in lower-bound order for the overlap sweep."""
-        order = np.argsort(self.lower[:, self.sort_dimension], kind="stable")
-        for name in ("lower", "upper", "density", "weight"):
+        order = np.argsort(self.lower[:, self.sort_dimension], kind='stable')
+        for name in ('lower', 'upper', 'density', 'weight'):
             setattr(self, name, np.ascontiguousarray(getattr(self, name)[order]))
 
     @property
@@ -99,10 +101,14 @@ class EventBoxes:
 
     Since the block densities are independent, the integrated joint
     density is the product of their two integrals.
+    Optional prior values have shape (intrinsic boxes, 2 hypotheses, 9 points).
     """
 
     blocks: tuple[BoxSet, BoxSet]
     retained_probability: float
+    prior: np.ndarray | None = None
+    likelihood: np.ndarray | None = None
+    arrival_time: float | None = None
 
     def __iter__(self):
         """Allow ``first, second = event`` when working with the blocks."""
@@ -124,25 +130,22 @@ def pick_centers(
     return samples[rng.choice(len(samples), size=n_centers, replace=False)]
 
 
-def _make_grid_edges(samples: np.ndarray, centers: np.ndarray) -> tuple[np.ndarray, ...]:
-    """Return the ordered separators for every coordinate.
+def _grid_separators(centers: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Return the interior grid separators for every coordinate.
 
     Duplicate selected coordinates define the same separator and are removed.
     Midpoints use ``a + (b - a) / 2`` to avoid overflow for large coordinates.
     """
-    edges = []
-    for coordinate in range(samples.shape[1]):
-        selected = np.unique(centers[:, coordinate])
-        midpoints = selected[:-1] + (selected[1:] - selected[:-1]) / 2
-        lower = samples[:, coordinate].min()
-        upper = samples[:, coordinate].max()
-        edges.append(np.concatenate(([lower], midpoints, [upper])))
-    return tuple(edges)
+    separators = []
+    for column in centers.T:
+        selected = np.unique(column)
+        separators.append(selected[:-1] + (selected[1:] - selected[:-1]) / 2)
+    return tuple(separators)
 
 
 def _occupied_cell_bounds(
     samples: np.ndarray,
-    edges: tuple[np.ndarray, ...],
+    separators: tuple[np.ndarray, ...],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return sample counts and bounds for occupied preliminary grid cells.
 
@@ -152,13 +155,13 @@ def _occupied_cell_bounds(
     allocated, which is essential when many separators are used.
     """
     cell_index = [
-        np.searchsorted(axis_edges[1:-1], samples[:, coordinate], side="right")
-        for coordinate, axis_edges in enumerate(edges)
+        np.searchsorted(axis, column, side='right')
+        for axis, column in zip(separators, samples.T)
     ]
-    grid_shape = tuple(len(axis_edges) - 1 for axis_edges in edges)
+    grid_shape = tuple(len(axis) + 1 for axis in separators)
     flat_index = np.ravel_multi_index(cell_index, grid_shape)
 
-    order = np.argsort(flat_index)
+    order = np.argsort(flat_index, kind='stable')
     sorted_index = flat_index[order]
     starts = np.flatnonzero(np.r_[True, sorted_index[1:] != sorted_index[:-1]])
     counts = np.diff(np.r_[starts, len(samples)])
@@ -197,17 +200,23 @@ def make_boxes(
     """
     samples = np.asarray(samples, dtype=np.float64)
     centers = np.asarray(centers, dtype=np.float64)
-    edges = _make_grid_edges(samples, centers)
-    counts, sample_lower, sample_upper = _occupied_cell_bounds(samples, edges)
+    if samples.ndim != 2 or centers.ndim != 2 or centers.shape[1] != samples.shape[1]:
+        raise ValueError('Samples and centers must be two-dimensional with the same columns')
+    if not len(samples):
+        raise ValueError('Box generation requires at least one sample')
+    separators = _grid_separators(centers)
+    counts, sample_lower, sample_upper = _occupied_cell_bounds(samples, separators)
     keep = counts > 1
     lower = sample_lower[keep]
     upper = sample_upper[keep]
     counts = counts[keep]
     volume = np.prod(upper - lower, axis=1)
     density = counts / (len(samples) * volume)
-    box_centers = lower + (upper - lower) / 2
-    weight = (np.ones(len(lower), dtype=np.float64) if weight_function is None else
-              np.asarray(weight_function(box_centers), dtype=np.float64))
+    if weight_function is None:
+        weight = np.ones(len(lower))
+    else:
+        box_centers = lower + (upper - lower) / 2
+        weight = np.asarray(weight_function(box_centers), dtype=np.float64)
     return BoxSet(lower, upper, density, weight, sort_dimension)
 
 
@@ -248,9 +257,11 @@ def make_box_trials(
     retained-probability warning still applies to the winning realisation.
     """
     samples = np.asarray(samples)
+    if samples.ndim != 2:
+        raise ValueError('Box trials require a two-dimensional sample array')
     ntrial = {3: 5, 2: 10}.get(samples.shape[1], 1) if ntrial is None else ntrial
     if ntrial < 1:
-        raise ValueError("ntrial must be positive")
+        raise ValueError('ntrial must be positive')
     rng = np.random.default_rng() if rng is None else rng
     volumes = np.empty(ntrial)
     best = None
@@ -307,8 +318,8 @@ def make_event_boxes(
     samples = np.asarray(samples)
     rng = np.random.default_rng() if rng is None else rng
     d0, d1 = block_dimensions
-    if d0 <= 0 or d1 <= 0 or d0+d1 != samples.shape[1]:
-        raise ValueError("Two positive block dimensions must sum to the sample column count")
+    if samples.ndim != 2 or d0 <= 0 or d1 <= 0 or d0+d1 != samples.shape[1]:
+        raise ValueError('Two positive block dimensions must sum to the sample column count')
     first = samples[:, :d0]
     second = samples[:, d0:]
     trials = (None, None) if ntrial is None else ntrial
@@ -318,8 +329,8 @@ def make_event_boxes(
     retained_probability = blocks[0].retained_probability * blocks[1].retained_probability
     discarded_probability = 1 - retained_probability
     if discarded_probability > 0.001 + 1e-12:
-        warnings.warn(f"Event boxes retain {100 * retained_probability:.4f}% of the "
-                      "sample probability (more than 0.1% was discarded)",
+        warnings.warn(f'Event boxes retain {100 * retained_probability:.4f}% of the '
+                      'sample probability (more than 0.1% was discarded)',
                       RuntimeWarning, stacklevel=2)
     return EventBoxes(blocks, retained_probability)
 
@@ -332,15 +343,29 @@ def save_event_boxes(path: str | Path, event: EventBoxes) -> None:
     little-endian float64 value ``retained_probability``. Next come
     ``n0`` rows of ``2*d0+2`` little-endian float64 values, then ``n1`` rows of
     ``2*d1+2`` values. Each row stores lower bounds, upper bounds, density,
-    and weight in that order. No Python-specific serialization is used.
+    and weight in that order. With prior values the magic is ``BXOV3``. Those
+    values follow the two blocks in intrinsic box order. See bo/README.md.
     """
     first, second = event.blocks
-    with open(path, "wb") as output:
-        output.write(_HEADER.pack(_MAGIC, first.dimension, first.n_boxes,
+    with open(path, 'wb') as output:
+        magic = _MAGIC if event.prior is None else _PRIOR_MAGIC
+        extended = event.likelihood is not None or event.arrival_time is not None
+        if extended:
+            magic = _LIKELIHOOD_MAGIC
+        output.write(_HEADER.pack(magic, first.dimension, first.n_boxes,
                                   second.dimension, second.n_boxes,
                                   event.retained_probability))
-        output.write(first.rows().astype("<f8", copy=False).tobytes())
-        output.write(second.rows().astype("<f8", copy=False).tobytes())
+        output.write(first.rows().astype('<f8', copy=False).tobytes())
+        output.write(second.rows().astype('<f8', copy=False).tobytes())
+        if event.prior is not None:
+            output.write(event.prior.astype('<f8', copy=False).tobytes())
+        if event.likelihood is not None:
+            output.write(event.likelihood.astype('<f8', copy=False).tobytes())
+        if extended:
+            arrival = np.nan if event.arrival_time is None else event.arrival_time
+            trailer = np.array([event.prior is not None, event.likelihood is not None, arrival],
+                               dtype='<f8')
+            output.write(trailer.tobytes())
 
 
 def load_event_boxes(
@@ -352,26 +377,46 @@ def load_event_boxes(
     Ordering metadata is not stored in the binary format; the caller supplies
     ``sort_dimensions`` when an order other than the first coordinate is needed.
     """
-    with open(path, "rb") as source:
+    with open(path, 'rb') as source:
         header = source.read(_HEADER.size)
         if len(header) != _HEADER.size:
-            raise ValueError(f"Expected a {_HEADER.size}-byte header, found {len(header)} bytes")
+            raise ValueError(f'Expected a {_HEADER.size}-byte header, found {len(header)} bytes')
         magic, d0, n0, d1, n1, retained_probability = _HEADER.unpack(header)
-        if magic != _MAGIC:
-            raise ValueError("Not a probability box file")
+        if magic not in (_MAGIC, _PRIOR_MAGIC, _LIKELIHOOD_MAGIC):
+            raise ValueError('Not a probability box file')
         layout = ((d0, n0), (d1, n1))
         expected_values = sum(n_boxes * (2 * dimension + 2)
                               for dimension, n_boxes in layout)
-        values = np.frombuffer(source.read(), dtype="<f8")
-        if len(values) != expected_values:
-            raise ValueError(f"Expected {expected_values} box values, found {len(values)}")
+        values = np.frombuffer(source.read(), dtype='<f8')
+        arrival_time = likelihood = None
+        has_likelihood = False
+        has_prior = magic == _PRIOR_MAGIC
+        if magic == _LIKELIHOOD_MAGIC:
+            if len(values) < 3:
+                raise ValueError(f'Missing BXOV4 trailer in {path}')
+            has_prior, has_likelihood, arrival = values[-3:]
+            if has_prior not in (0, 1) or has_likelihood not in (0, 1):
+                raise ValueError(f'Invalid BXOV4 trailer in {path}')
+            arrival_time = float(arrival) if np.isfinite(arrival) else None
+            values = values[:-3]
+        prior_values = n0 * 18 if has_prior else 0
+        likelihood_start = expected_values + prior_values
+        if len(values) != likelihood_start + (n0 if has_likelihood else 0):
+            raise ValueError(f'Unexpected number of box values in {path}')
 
         blocks = []
+        prior = None
         start = 0
         for block_index, (dimension, n_boxes) in enumerate(layout):
             n_values = n_boxes * (2 * dimension + 2)
             rows = values[start:start + n_values].reshape(n_boxes, 2 * dimension + 2)
+            if block_index == 0 and (has_prior or has_likelihood):
+                order = np.argsort(rows[:, sort_dimensions[0]], kind='stable')
+                if has_prior:
+                    prior = values[expected_values:likelihood_start].reshape(n0, 2, 9)[order]
+                if has_likelihood:
+                    likelihood = values[likelihood_start:][order]
             blocks.append(BoxSet(rows[:, :dimension], rows[:, dimension:2*dimension],
                                  rows[:, -2], rows[:, -1], sort_dimensions[block_index]))
             start += n_values
-    return EventBoxes((blocks[0], blocks[1]), retained_probability)
+    return EventBoxes((blocks[0], blocks[1]), retained_probability, prior, likelihood, arrival_time)

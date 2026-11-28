@@ -10,7 +10,9 @@ validation and scope. All demonstrations are in `validation/playground.ipynb`.
 `make_event_boxes(samples, n_centers=(4,8), rng=None, sort_dimensions=(0,0),
 block_dimensions=(3,2), ntrial=None)` splits consecutive sample columns into two
 independent blocks. A trial picks sample rows without replacement. Each coordinate
-uses sorted unique selected values, midpoint separators and global sample extrema.
+uses sorted unique selected values and midpoint separators. Assigning samples to
+cells requires only the interior separators. Bounds come from the samples in each
+occupied cell, including those at the outer edges.
 The Cartesian grid is represented by occupied cells only. Cells with zero or one
 sample are discarded; every other cell shrinks to its contained samples' bounds.
 
@@ -34,7 +36,7 @@ first trial. `BoxTrials` exposes `boxes`, selected sample `centers`, one scalar
 `make_boxes(samples, centers, weight_function=None, sort_dimension=0)` constructs
 one grid from explicit centers. Optional weights accept an `(n_boxes,d)` array of
 final geometric centers and return one value per box. Trials evaluate weights only
-on the winner. Event generation and CLI jobs use weights of one.
+on the winner. Box generation uses weights of one in the legacy weight column.
 
 ## Stored objects
 
@@ -76,6 +78,8 @@ overall bounds, skip a rejected prefix and stop at a sorted lower bound beyond t
 current upper bound. Other coordinates reject immediately on nonpositive width.
 Upper bounds need not be sorted; the loop does not skip arbitrary boxes permanently.
 No individual-box BVH is used. Worst-case box work remains quadratic in box counts.
+The usual 2D and 3D blocks sorted on their first axis use the same sweep with the
+dimension and axis fixed at compile time. Other layouts use the general sweep.
 
 | Function | Inputs and result |
 | --- | --- |
@@ -117,6 +121,8 @@ returns it with its original settings; rebuild from events to change settings.
 Pair finding uses geometry, not weights/density: zero/signed weights can make a
 selected pair's integral zero. Use separate detection and full collections in identical
 order to select high-density subsets, then integrate all full boxes of selected events.
+Cached within-list CSV jobs reuse the enclosing partitions already stored in the
+index. Each row sends the selected pairs to the C++ calculator in one call.
 
 The C++ code is serial and releases Python's interpreter lock. Reuse an index
 sequentially: its latest-call counter is mutable and shared concurrent calls are not
@@ -140,6 +146,114 @@ It is followed by `n0` rows of `2*d0+2` float64 values and `n1` rows of `2*d1+2`
 values. Rows contain lower coordinates, upper coordinates, density, weight, in that
 order. Total size is `32 + 8*(n0*(2*d0+2)+n1*(2*d1+2))` bytes. C++ readers must
 interpret the byte layout rather than assuming a native padded struct.
+
+## Prior-weighted integrals
+
+The intrinsic coordinates are `log10_chirp_mass`, `log10_mass_ratio` and `chi_eff`.
+The sky coordinates are `ra` and `sin_dec`. For intrinsic density $p_i$, sky
+density $s_i$, and prior densities $h_L$ and $h_U$, the scores are
+
+$$
+IO = \frac{\int p_1 p_2 h_L\,d^3x}
+          {(\int p_1 h_U\,d^3x)(\int p_2 h_U\,d^3x)},\qquad
+SO = \frac{\int s_1 s_2\,d^2r}{4\pi},\qquad BO=IO\,SO.
+$$
+
+Both prior histograms use a common rectangular grid spanning their sample extrema.
+Convolve the counts with a Gaussian of width one bin, add one count per bin, then
+divide by the total count times the bin volume. Interpolate linearly between bin
+centers along each coordinate and extend the terminal bins to the grid edges. Prior
+lookups outside the grid use its floor as a numerical approximation in that region.
+
+For each box, let $t$ be the normalized coordinate of a point relative to the
+center, with the box corners at $t_k=\pm1$. Let `r = max(abs(t))`. Interpolate the
+four face values bilinearly at `t/r`, then take a linear blend of that value and the
+center value with weights `r` and `1-r`. The mean of this interpolant across the
+whole box is one quarter of the center value plus three quarters of the mean of the
+eight vertex values. Multiply this mean for $h_U$ by the posterior probability in
+each box to obtain each denominator.
+
+For intersecting boxes, evaluate both $h_L$ interpolants at the center of their
+intersection. Average these two values with the same inverse-volume weights as
+in the original integral. Multiply by the intersection volume and both posterior
+densities and sum over intersections for the numerator.
+
+`overlap_scores(a, b)` returns `(IO, SO, BO)`. With the unit-prior setting, or
+explicit prior arrays of ones, the two block integrals use the original convention
+without denominator or sky normalization, reproducing the original overlap as their
+product. The CSV pair jobs run the geometry check first and calculate these integrals
+only when both blocks intersect.
+
+For a comparison on the same boxes, `overlap_scores(a, b, unit_intrinsic=True)`
+sets the intrinsic intersection weight to one and omits the two HU integrals.
+It still divides the sky overlap by $4\pi$. The CLI option is
+`--unit-intrinsic-priors`.
+
+Files with bundled priors have magic `BXOV3` followed by three zero bytes. Their
+header and ordinary rows match BXOV2. After both blocks, each intrinsic box stores
+18 little-endian float64 values, first for $h_L$, then $h_U$. For each prior, the
+first entry is the box center and the next eight are vertices in the order defined
+by the bit mask for upper coordinates, with coordinate zero in the least significant
+bit. An intrinsic row and its prior values are reordered together if loaded with a
+different sort coordinate.
+
+### PE prior correction
+
+Write $q=m_2/m_1$ and $\mathcal M=m_1q^{3/5}(1+q)^{-1/5}$. At fixed $q$,
+$\partial m_1/\partial\mathcal M=m_1/\mathcal M$. The determinant for
+$(\mathcal M,q)\mapsto(m_1,m_2)$ is therefore $m_1^2/\mathcal M$.
+For $x=\log_{10}\mathcal M$ and $y=\log_{10}q$, the uniform component-mass
+prior gives a density proportional to $(\ln 10)^2 q m_1^2$ in $(x,y)$.
+This holds inside the PE mass bounds. The overall normalization cancels
+from IO.
+
+For a spin magnitude uniform on $[0,A]$, with an isotropic direction, the
+aligned projection $z$ has conditional density $1/(2a)$ on $[-a,a]$ at
+fixed magnitude $a$. Averaging over $a$ gives
+$f_A(z)=\ln(A/|z|)/(2A)$ for $|z|<A$. Let $a_q=1/(1+q)$ and $b_q=q/(1+q)$.
+The conditional effective spin density is
+
+$$
+f(\chi_{\rm eff}\mid q)=\frac{1}{a_q}
+\int_{-A}^{A} f_A(z_2) f_A\left(\frac{\chi_{\rm eff}-b_qz_2}{a_q}\right)\,dz_2 .
+$$
+
+The quadrature splits at the projected-spin singularities and clips to
+the common support of the two factors. Multiplying this density by the
+mass Jacobian gives the intrinsic PE density up to a constant. The spin
+bound affects this marginal throughout its support and defaults to $A=1$.
+
+The likelihood value for an intrinsic box is its posterior density divided
+by the PE density at its center. The event evidence and the mass-prior
+normalization cancel between the numerator and the two denominators. To
+calculate likelihood IO, use these preweighted values in the density slots
+of the existing overlap calculator. The geometry, sky block and population
+prior interpolation use their original box data.
+
+`BXOV4` keeps the BXOV2 header and ordinary rows, followed by any BXOV3
+population prior values and the optional likelihood values (one float64
+per intrinsic box). Its final three float64 values mark whether population
+priors and likelihood values are present and give the median arrival time in
+GPS seconds. A NaN arrival time represents a box file with no saved time.
+
+### Time-delay ratio
+
+For two median PE arrival times, let $d=|t_2-t_1|$. Smooth the histogram of
+lensed $\log_{10}d$ with a one-bin Gaussian, add one count per bin and normalize.
+The grid extends through the observing window if it exceeds the largest sampled
+lensed delay, so long delays use the smoothed tail or the count floor.
+Convert the interpolated histogram density to a density in seconds by
+dividing by $d\ln 10$. The lensed density is zero outside its histogram edges.
+
+For the empirical unlensed model, smooth and normalize the arrival-time
+histogram and take its autocorrelation. The absolute delay density is
+$2\int p(t)p(t+d)\,dt$ for $d\ge0$. For a piecewise constant arrival density
+with bin spacing $h$ and bin probabilities $p_i$, this is
+$2\sum_i p_i p_{i+k}/h$ at $d=kh$, with linear interpolation between grid lags.
+The homogeneous Poisson option conditions on two events in a window of duration
+$T$ and gives the triangle $2(T-d)/T^2$ for $0\le d\le T$.
+RLU divides the lensed density by the unlensed density in the same units.
+A positive lensed density at an impossible background delay gives an infinite ratio.
 
 ## Connected or otherwise known matching pairs
 

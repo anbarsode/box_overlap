@@ -15,11 +15,11 @@ def _core():
     try:
         from . import _overlap
     except ImportError as error:
-        raise ImportError("Build the overlap core with: python -m bo.build_overlap") from error
+        raise ImportError('Build the overlap core with: python -m bo.build_overlap') from error
     return _overlap
 
 
-def prepare_event(event: EventBoxes):
+def prepare_event(event: EventBoxes, *, likelihood=False):
     """Return a C++ snapshot of an EventBoxes or an already prepared event.
 
     Bounds, densities and weights are copied; inverse volumes and global bounds
@@ -28,9 +28,22 @@ def prepare_event(event: EventBoxes):
     """
     core = _core()
     if isinstance(event, core.PreparedEvent):
+        if likelihood:
+            raise ValueError('Likelihood preparation requires saved box weights')
         return event
     a, b = event.blocks
-    return core.PreparedEvent(a.rows(), b.rows(), a.sort_dimension, b.sort_dimension)
+    intrinsic = a.rows()
+    if likelihood:
+        if event.likelihood is None:
+            raise ValueError('Likelihood IO requires boxes created with --pe-prior')
+        # Substitute the preweighted box values in the usual density slot.
+        intrinsic[:, -2] = event.likelihood
+    return core.PreparedEvent(intrinsic, b.rows(), a.sort_dimension, b.sort_dimension, event.prior)
+
+
+def overlap_scores(event_a, event_b, *, unit_intrinsic=False):
+    """Return intrinsic overlap, sky overlap and their product."""
+    return _core().overlap_scores(prepare_event(event_a), prepare_event(event_b), unit_intrinsic)
 
 
 def prepare_events(events):
@@ -66,8 +79,8 @@ def overlap_NvN_pairs(events, event_pairs) -> np.ndarray:
     zero. Filtering for nonzero pairs is the caller's responsibility.
     """
     pairs = np.asarray(event_pairs)
-    if pairs.dtype.kind not in "iu":
-        raise TypeError("event_pairs must contain integer indices")
+    if pairs.dtype.kind not in 'iu':
+        raise TypeError('event_pairs must contain integer indices')
     return _core().overlap_NvN_pairs(prepare_events(events), pairs)
 
 
@@ -142,7 +155,7 @@ def find_NvN_batches(events_or_index, batch_events: int = 64):
     into a list when the complete matching output is too large for memory.
     """
     if batch_events <= 0:
-        raise ValueError("batch_events must be positive")
+        raise ValueError('batch_events must be positive')
     index = build_index(events_or_index)
     core = _core()
     for start in range(0, len(index), batch_events):

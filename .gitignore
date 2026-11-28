@@ -11,6 +11,7 @@ validation/CAMP_results/boxes
 
 # Generated production and notebook output
 /event_boxes/
+/comparison/results/**/*.boxes
 
 *.npy
 *.png

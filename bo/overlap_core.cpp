@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <memory>
 #include <limits>
 #include <iterator>
@@ -16,9 +17,11 @@ using Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
 struct Block {
     size_t n, d, axis, stride;
+    bool unit_weights = true;
     std::vector<double> rows, inverse_volume, lower, upper;
 
-    Block(Array input, size_t coordinate) : axis(coordinate) {
+    Block(Array input, size_t coordinate, std::vector<size_t>* permutation = nullptr)
+        : axis(coordinate) {
         if (input.ndim() != 2 || input.shape(1) < 4 || (input.shape(1) - 2) % 2)
             throw std::invalid_argument("Box rows must have shape (n, 2*d+2)");
         n = input.shape(0);
@@ -34,14 +37,17 @@ struct Block {
         auto less = [&](size_t i, size_t j) {
             return source[i * stride + axis] < source[j * stride + axis];
         };
-        if (!std::is_sorted(order.begin(), order.end(), less))
+        if (!std::is_sorted(order.begin(), order.end(), less)) {
             std::stable_sort(order.begin(), order.end(), less);
+            if (permutation) *permutation = order;
+        }
         lower.assign(d, 0);
         upper.assign(d, 0);
         inverse_volume.resize(n);
         for (size_t i = 0; i < n; ++i) {
             double* row = rows.data() + i * stride;
             std::copy_n(source + order[i] * stride, stride, row);
+            unit_weights = unit_weights && row[stride - 1] == 1;
             double volume = 1;
             for (size_t k = 0; k < d; ++k) {
                 volume *= row[d + k] - row[k];
@@ -55,8 +61,35 @@ struct Block {
 
 struct Event {
     std::array<Block, 2> blocks;
-    Event(Array first, Array second, size_t axis0, size_t axis1)
-        : blocks{Block(first, axis0), Block(second, axis1)} {}
+    std::vector<double> priors;
+    double unlensed_mass = 0;
+
+    Event(Array first, Array second, size_t axis0, size_t axis1, py::object prior,
+          std::vector<size_t> intrinsic_order = {})
+        : blocks{Block(first, axis0, prior.is_none() ? nullptr : &intrinsic_order),
+                 Block(second, axis1)} {
+        if (prior.is_none()) return;
+        auto values = prior.cast<Array>();
+        const auto& block = blocks[0];
+        if (block.d != 3 || values.ndim() != 3 || size_t(values.shape(0)) != block.n ||
+            values.shape(1) != 2 || values.shape(2) != 9)
+            throw std::invalid_argument("Intrinsic prior array must have shape (n_boxes, 2, 9)");
+        if (std::all_of(values.data(), values.data() + values.size(),
+                        [](double value) { return value == 1; })) return;
+        priors.assign(values.data(), values.data() + values.size());
+        if (!intrinsic_order.empty()) {
+            for (size_t i = 0; i < block.n; ++i)
+                std::copy_n(values.data() + 18*intrinsic_order[i], 18, priors.data() + 18*i);
+        }
+        for (size_t i = 0; i < block.n; ++i) {
+            if (!std::isfinite(block.inverse_volume[i])) continue;
+            const double* row = block.rows.data() + i * block.stride;
+            const double* hu = priors.data() + i * 18 + 9;
+            // Integrate the center-to-face linear interpolant over the whole box.
+            double mean = hu[0] / 4 + 3 * std::accumulate(hu + 1, hu + 9, 0.0) / 32;
+            unlensed_mass += mean * row[block.stride - 2] / block.inverse_volume[i];
+        }
+    }
 };
 using EventPtr = std::shared_ptr<Event>;
 struct Events {
@@ -64,47 +97,117 @@ struct Events {
     explicit Events(std::vector<EventPtr> events) : values(std::move(events)) {}
 };
 
-static double block_overlap(const Block& a, const Block& b) {
-    if (a.d != b.d || a.axis != b.axis)
-        throw std::invalid_argument("Events must use matching dimensions and ordering coordinates");
-    if (!a.n || !b.n) return 0;
-    for (size_t k = 0; k < a.d; ++k)
-        if (a.upper[k] <= b.lower[k] || b.upper[k] <= a.lower[k]) return 0;
+// Interpolate from the center to a point on the boundary. On each face the
+// boundary value is bilinear in the two coordinates spanning that face.
+static double interpolate_prior(const double* field, const double* row,
+                                const std::array<double, 3>& point) {
+    std::array<double, 3> offset;
+    double radius = 0;
+    for (size_t k = 0; k < 3; ++k) {
+        offset[k] = 2 * (point[k] - row[k]) / (row[k+3] - row[k]) - 1;
+        radius = std::max(radius, std::abs(offset[k]));
+    }
+    if (radius == 0) return field[0];
+    std::array<double, 3> t;
+    for (size_t k = 0; k < 3; ++k) t[k] = (1 + offset[k] / radius) / 2;
 
+    // Reuse the xy weights on both z faces. Keep the original summation order.
+    std::array<double, 4> plane = {(1 - t[0]) * (1 - t[1]), t[0] * (1 - t[1]),
+                                   (1 - t[0]) * t[1], t[0] * t[1]};
+    double face = 0;
+    for (size_t v = 0; v < 4; ++v) face += (plane[v] * (1 - t[2])) * field[v+1];
+    for (size_t v = 0; v < 4; ++v) face += (plane[v] * t[2]) * field[v+5];
+    return (1 - radius) * field[0] + radius * face;
+}
+
+template <size_t Dimension, bool FirstAxis>
+static double sweep_overlap(const Block& a, const Block& b,
+                            const double* prior_a, const double* prior_b, bool unit_weight) {
+    const size_t d = Dimension ? Dimension : a.d;
+    const size_t axis = FirstAxis ? 0 : a.axis;
+    const size_t stride = 2*d + 2;
     double total = 0;
     size_t start = 0;
     for (size_t i = 0; i < a.n; ++i) {
-        const double* x = a.rows.data() + i * a.stride;
+        const double* x = a.rows.data() + i * stride;
         // Lower bounds of A are monotone. Only discard a PREFIX of B here:
         // sorted lower bounds do not imply sorted upper bounds.
-        while (start < b.n && b.rows[start * b.stride + b.d + b.axis] <= x[a.axis])
+        while (start < b.n && b.rows[start * stride + d + axis] <= x[axis])
             ++start;
         for (size_t j = start; j < b.n; ++j) {
-            const double* y = b.rows.data() + j * b.stride;
-            if (y[b.axis] >= x[a.d + a.axis]) break;
-            double width = std::min(x[a.d + a.axis], y[b.d + b.axis])
-                         - std::max(x[a.axis], y[b.axis]);
+            const double* y = b.rows.data() + j * stride;
+            if (y[axis] >= x[d + axis]) break;
+            double width = std::min(x[d + axis], y[d + axis]) - std::max(x[axis], y[axis]);
             if (width <= 0) continue;
             double volume = width;
-            for (size_t k = 0; k < a.d; ++k) {
-                if (k == a.axis) continue;
-                width = std::min(x[a.d + k], y[b.d + k]) - std::max(x[k], y[k]);
+            for (size_t k = 0; k < d; ++k) {
+                if (k == axis) continue;
+                width = std::min(x[d + k], y[d + k]) - std::max(x[k], y[k]);
                 if (width <= 0) { volume = 0; break; }
                 volume *= width;
             }
             if (volume == 0) continue;
             // fA=Vintersection/VA, fB=Vintersection/VB. Cancel Vintersection
             // in (fA*wA + fB*wB)/(fA+fB); inverse volumes are cached once.
-            double effective_weight = (x[a.stride - 1] * a.inverse_volume[i]
-                                     + y[b.stride - 1] * b.inverse_volume[j])
-                                    / (a.inverse_volume[i] + b.inverse_volume[j]);
-            total += volume * x[a.stride - 2] * y[b.stride - 2] * effective_weight;
+            double effective_weight = 1;
+            if (Dimension != 2 && prior_a) {
+                std::array<double, 3> mid;
+                for (size_t k = 0; k < 3; ++k)
+                    mid[k] = (std::max(x[k], y[k]) + std::min(x[3+k], y[3+k])) / 2;
+                const double hl_a = interpolate_prior(prior_a + 18*i, x, mid);
+                const double hl_b = interpolate_prior(prior_b + 18*j, y, mid);
+                effective_weight = (hl_a * a.inverse_volume[i] + hl_b * b.inverse_volume[j])
+                                 / (a.inverse_volume[i] + b.inverse_volume[j]);
+            } else if (!unit_weight) {
+                effective_weight = (x[stride - 1] * a.inverse_volume[i]
+                                  + y[stride - 1] * b.inverse_volume[j])
+                                 / (a.inverse_volume[i] + b.inverse_volume[j]);
+            }
+            total += volume * x[stride - 2] * y[stride - 2] * effective_weight;
         }
     }
     return total;
 }
 
+static double block_overlap(const Block& a, const Block& b,
+                            const double* prior_a = nullptr, const double* prior_b = nullptr,
+                            bool unit_weight = false) {
+    if (a.d != b.d || a.axis != b.axis)
+        throw std::invalid_argument("Events must use matching dimensions and ordering coordinates");
+    if (!a.n || !b.n) return 0;
+    for (size_t k = 0; k < a.d; ++k)
+        if (a.upper[k] <= b.lower[k] || b.upper[k] <= a.lower[k]) return 0;
+
+    // The standard intrinsic and sky layouts use their first axis. Specialize
+    // the same sweep so the compiler can unroll coordinate checks and row access.
+    unit_weight = unit_weight || (a.unit_weights && b.unit_weights);
+    if (a.axis == 0) {
+        if (a.d == 3) return sweep_overlap<3, true>(a, b, prior_a, prior_b, unit_weight);
+        if (a.d == 2) return sweep_overlap<2, true>(a, b, nullptr, nullptr, unit_weight);
+    }
+    return sweep_overlap<0, false>(a, b, prior_a, prior_b, unit_weight);
+}
+
+static std::array<double, 3> overlap_scores(const Event& a, const Event& b,
+                                           bool unit_intrinsic = false) {
+    if (!unit_intrinsic && a.blocks[0].n && b.blocks[0].n &&
+        a.priors.empty() != b.priors.empty())
+        throw std::invalid_argument("Pair events must both use priors or both use unit weights");
+    const bool weighted = !a.priors.empty() || !b.priors.empty();
+    const bool integrate_prior = !unit_intrinsic && !a.priors.empty() && !b.priors.empty();
+    double io = block_overlap(a.blocks[0], b.blocks[0],
+                              integrate_prior ? a.priors.data() : nullptr,
+                              integrate_prior ? b.priors.data() : nullptr, unit_intrinsic);
+    double so = block_overlap(a.blocks[1], b.blocks[1]);
+    if (integrate_prior && io != 0) io /= a.unlensed_mass * b.unlensed_mass;
+    if (weighted || unit_intrinsic) {
+        so /= 4 * std::acos(-1.0);
+    }
+    return {io, so, io * so};
+}
+
 static double event_overlap(const Event& a, const Event& b) {
+    if (!a.priors.empty() || !b.priors.empty()) return overlap_scores(a, b)[2];
     // Check the first (normally 3D) block before the second (normally 2D).
     double first = block_overlap(a.blocks[0], b.blocks[0]);
     if (first == 0) return 0;
@@ -385,7 +488,18 @@ static py::array_t<int64_t> find_pairs_range(const EventIndex& index,
 PYBIND11_MODULE(_overlap, m) {
     m.doc() = "Single-threaded sorted box overlap calculations";
     py::class_<Event, EventPtr>(m, "PreparedEvent")
-        .def(py::init<Array, Array, size_t, size_t>());
+        .def(py::init<Array, Array, size_t, size_t, py::object>(),
+             py::arg("first"), py::arg("second"), py::arg("axis0"), py::arg("axis1"),
+             py::arg("prior") = py::none());
+    m.def("intersects", [](const Event& a, const Event& b, std::array<size_t, 2> order) {
+        if (order[0] > 1 || order[1] != 1 - order[0])
+            throw std::invalid_argument("Block order must contain 0 and 1");
+        py::gil_scoped_release release;
+        return block_intersects(a.blocks[order[0]], b.blocks[order[0]]) &&
+               block_intersects(a.blocks[order[1]], b.blocks[order[1]]);
+    });
+    m.def("overlap_scores", &overlap_scores, py::arg("a"), py::arg("b"),
+          py::arg("unit_intrinsic") = false, py::call_guard<py::gil_scoped_release>());
     py::class_<Events>(m, "PreparedEvents")
         .def(py::init<std::vector<EventPtr>>())
         .def("__len__", [](const Events& e) { return e.values.size(); });
@@ -403,6 +517,33 @@ PYBIND11_MODULE(_overlap, m) {
         { py::gil_scoped_release release; hits = index.query(event); }
         py::array_t<int64_t> result(hits.size());
         std::copy(hits.begin(), hits.end(), result.mutable_data());
+        return result;
+    });
+    m.def("find_indexed_row", [](const EventIndex& index, size_t i) {
+        if (i >= index.events.size()) throw std::out_of_range("Event outside index");
+        std::vector<int64_t> hits;
+        {
+            py::gil_scoped_release release;
+            hits = index.query(*index.events[i], i);
+        }
+        py::array_t<int64_t> result(hits.size());
+        std::copy(hits.begin(), hits.end(), result.mutable_data());
+        return result;
+    });
+    m.def("overlap_score_row", [](const Event& event, const Events& events,
+             py::array_t<int64_t, py::array::c_style | py::array::forcecast> hits, bool unit) {
+        if (hits.ndim() != 1) throw std::invalid_argument("Hits must be one-dimensional");
+        auto positions = hits.unchecked<1>();
+        py::array_t<double> result({hits.size(), py::ssize_t(3)});
+        double* out = result.mutable_data();
+        py::gil_scoped_release release;
+        for (py::ssize_t k = 0; k < hits.size(); ++k) {
+            int64_t j = positions(k);
+            if (j < 0 || size_t(j) >= events.values.size())
+                throw std::out_of_range("Event outside indexed score row");
+            auto scores = overlap_scores(event, *events.values[j], unit);
+            std::copy(scores.begin(), scores.end(), out + 3*k);
+        }
         return result;
     });
     m.def("partition_bounds", [](const Event& event, size_t block, size_t count) {
