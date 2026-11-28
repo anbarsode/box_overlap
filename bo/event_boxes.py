@@ -177,27 +177,7 @@ def make_boxes(
     weight_function: WeightFunction | None = None,
     sort_dimension: int = 0,
 ) -> BoxSet:
-    """Build occupied boxes for one probability block.
-
-    Parameters
-    ----------
-    samples:
-        All joint samples, with shape ``(n_samples, dimension)``.
-    centers:
-        Randomly chosen rows of ``samples``. Their sorted coordinates set
-        midpoint separators independently in each dimension.
-    weight_function:
-        Optional function accepting box centers of shape ``(n_boxes, dimension)``
-        and returning one weight per box. The current default is one everywhere.
-
-    sort_dimension:
-        Coordinate whose lower bounds order the final boxes; defaults to zero.
-
-    Only occupied cells are constructed. Single-sample cells are discarded;
-    the other boxes are shrunk to the minimum and maximum coordinates of their
-    assigned samples. The work therefore scales mainly with the number of
-    samples, not the potentially large full grid.
-    """
+    """Build occupied boxes, using grid bounds for collapsed dimensions."""
     samples = np.asarray(samples, dtype=np.float64)
     centers = np.asarray(centers, dtype=np.float64)
     if samples.ndim != 2 or centers.ndim != 2 or centers.shape[1] != samples.shape[1]:
@@ -207,10 +187,26 @@ def make_boxes(
     separators = _grid_separators(centers)
     counts, sample_lower, sample_upper = _occupied_cell_bounds(samples, separators)
     keep = counts > 1
-    lower = sample_lower[keep]
-    upper = sample_upper[keep]
     counts = counts[keep]
+    lower = sample_lower[keep].copy()
+    upper = sample_upper[keep].copy()
+    occupied_cells = np.array(
+        np.unravel_index(occupied_flat[keep], grid_shape)
+    ).T
+
+    # A collapsed sample range is expanded to its original grid-cell extent.
+    for i, cell in enumerate(occupied_cells):
+        for j, axis_edges in enumerate(edges):
+            if upper[i, j] <= lower[i, j]:
+                lower[i, j] = axis_edges[cell[j]]
+                upper[i, j] = axis_edges[cell[j] + 1]
+
     volume = np.prod(upper - lower, axis=1)
+    if not np.isfinite(volume).all() or np.any(volume <= 0):
+        raise ValueError(
+            "Non-positive box volume remains after fallback to grid bounds."
+        )
+
     density = counts / (len(samples) * volume)
     if weight_function is None:
         weight = np.ones(len(lower))
