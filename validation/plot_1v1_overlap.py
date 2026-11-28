@@ -149,7 +149,8 @@ if __name__=='__main__':
     parser.add_argument('--bins',type=int,default=96)
     args=parser.parse_args()
     folder=Path(__file__).parent
-    samples=[np.load(folder/'ARAK_samples'/f'event_{i}.npy', mmap_mode='r') for i in (args.idx1,args.idx2)]
+    samples = [np.load(folder/'ARAK_samples'/f'event_{i}.npy', mmap_mode='r')
+               for i in (args.idx1, args.idx2)]
     events=[make_event_boxes(x,rng=np.random.default_rng(91+i))
             for x,i in zip(samples,(args.idx1,args.idx2))]
     out=folder/'pair_finder_results'/f'1v1_{args.idx1}_{args.idx2}.jpg'

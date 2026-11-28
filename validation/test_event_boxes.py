@@ -10,9 +10,9 @@ import sys
 import tempfile
 import warnings
 
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
+os.environ['OPENBLAS_NUM_THREADS'] = '1'
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
 
 import numpy as np
 
@@ -103,7 +103,7 @@ def test_against_explicit_full_grid():
         actual = make_boxes(samples, centers, weight_function)
         expected = reference_boxes(samples, centers, weight_function)
         expected_rows = np.column_stack(expected)
-        expected_rows = expected_rows[np.argsort(expected_rows[:, 0], kind="stable")]
+        expected_rows = expected_rows[np.argsort(expected_rows[:, 0], kind='stable')]
         np.testing.assert_allclose(actual.rows(), expected_rows)
 
 
@@ -125,7 +125,7 @@ def test_singleton_discard():
 
 def test_arak_event():
     """Use a supplied five-dimensional event and verify file round-trip."""
-    samples = np.load(Path(__file__).parent / "ARAK_samples" / "event_0.npy")
+    samples = np.load(Path(__file__).parent / 'ARAK_samples' / 'event_0.npy')
     rng = np.random.default_rng(138)
     event = make_event_boxes(samples, n_centers=(5, 8), rng=rng, ntrial=(1, 1))
     first, second = event
@@ -143,7 +143,7 @@ def test_arak_event():
         np.testing.assert_allclose(integrated_probability, retained_fraction)
 
     with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "event_0.boxes"
+        path = Path(folder) / 'event_0.boxes'
         save_event_boxes(path, event)
         restored = load_event_boxes(path)
         for old, new in zip((first, second), restored):
@@ -170,7 +170,8 @@ def test_configurable_block_dimensions():
     for dimensions in ((2, 3), (1, 3), (2, 4)):
         samples = rng.normal(size=(2000, sum(dimensions)))
         event = make_event_boxes(samples, n_centers=(3, 3),
-                                 rng=np.random.default_rng(18), block_dimensions=dimensions, ntrial=(1, 1))
+                                 rng=np.random.default_rng(18), block_dimensions=dimensions,
+                                 ntrial=(1, 1))
         assert tuple(b.dimension for b in event.blocks) == dimensions
         choices = np.random.default_rng(18)
         d0 = dimensions[0]
@@ -186,11 +187,12 @@ def test_retained_probability_warning():
                         [0.5, 0.5, 0.5, 0.5, 0.5],
                         [2., 2., 2., 2., 2.]])
     with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        event = make_event_boxes(samples, n_centers=(2, 1), rng=np.random.default_rng(4), ntrial=(1, 1))
+        warnings.simplefilter('always')
+        event = make_event_boxes(samples, n_centers=(2, 1), rng=np.random.default_rng(4),
+                                 ntrial=(1, 1))
     np.testing.assert_allclose(event.retained_probability, 2. / 3.)
     assert len(caught) == 1
-    assert "more than 0.1% was discarded" in str(caught[0].message)
+    assert 'more than 0.1% was discarded' in str(caught[0].message)
 
 
 
@@ -237,7 +239,7 @@ def test_degenerate_volume_is_visible():
         assert np.isnan(boxes.retained_probability)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     test_degenerate_volume_is_visible()
     test_trial_selection()
     test_known_grid()
@@ -246,4 +248,4 @@ if __name__ == "__main__":
     test_arak_event()
     test_retained_probability_warning()
     test_configurable_block_dimensions()
-    print("Probability box checks passed")
+    print('Probability box checks passed')

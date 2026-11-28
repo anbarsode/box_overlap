@@ -46,7 +46,7 @@ Changing first-block trial counts also changes the shared generator state for bl
 `block_dimensions=(3,2)` sets the consecutive column split.
 `sort_dimensions=(0,0)` selects a coordinate local to each block for overlap sorting.
 Full public parameter descriptions and binary format are in [bo/README.md](../bo/README.md);
-[RUNNING.md](../RUNNING.md) gives executable commands and alternative settings.
+[README.md](../README.md) gives executable commands and alternative settings.
 
 ### Enclosing bounds and pair finding
 
@@ -340,6 +340,6 @@ Run from the project root with the `gw` environment:
 python validation/rerun_analysis.py --events 10000 --study-events 1000
 ```
 
-The [run guide](../RUNNING.md) explains production box generation, saved-box reuse, overlap batches and all settings. The [API documentation](../bo/README.md) describes algorithms and the binary format.
+The [run guide](../README.md) explains production box generation, saved-box reuse, overlap batches and all settings. The [API documentation](../bo/README.md) describes algorithms and the binary format.
 
 Measurements: `comparison_results/comparison.json`, `comparison.csv`, `direct_batches.csv`; `pair_finder_results/timings.csv`, `settings.json`, `rejection_study.json`, `histogram_comparison.csv`, `100v5.csv`. Test commands, exit codes, input/source hashes and job times are in `review_checks.json`; complete outputs are in `analysis_logs/`.

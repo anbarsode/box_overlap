@@ -1,7 +1,7 @@
 # Probability boxes and overlaps
 
 The reusable implementation is in `bo`; demonstrations and tests are in
-`validation`. See [RUNNING.md](../RUNNING.md) for complete commands and parameter
+`validation`. See [README.md](../README.md) for complete commands and parameter
 examples, and [the consolidated report](../validation/report.md) for measurements,
 validation and scope. All demonstrations are in `validation/playground.ipynb`.
 

@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import warnings
+from tqdm import tqdm
 for setting in ('OPENBLAS_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS'):
     os.environ[setting]='1'
 import numpy as np
@@ -45,7 +46,7 @@ def main():
     started=time.perf_counter()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore',RuntimeWarning)
-        for i in range(args.events):
+        for i in tqdm(range(args.events), desc='Preparing event boxes'):
             samples=np.load(samples_folder/f'event_{i}.npy',mmap_mode='r')
             lower.append(samples.min(0));upper.append(samples.max(0))
             prepared.append(prepare_event(make_event_boxes(samples,
@@ -53,8 +54,7 @@ def main():
             del samples
     settings['generation_and_preparation_s']=time.perf_counter()-started
     lower,upper=np.array(lower),np.array(upper)
-    pairs=np.array([(i,j) for i in range(args.events) for j in range(i+1,args.events)],
-                   dtype=np.int64)
+    pairs = np.column_stack(np.triu_indices(args.events, k=1)).astype(np.int64, copy=False)
     started=time.perf_counter()
     fast=overlap_NvN_pairs(prepare_events(prepared),pairs)
     settings['box_overlap_s']=time.perf_counter()-started
@@ -62,7 +62,7 @@ def main():
     counted_pairs=0
     bounds=np.stack((lower,upper),axis=1)
     started=time.perf_counter();last_progress=started;offset=0
-    for i in range(args.events-1):
+    for i in tqdm(range(args.events-1), desc='Comparing histograms'):
         a=np.load(samples_folder/f'event_{i}.npy',mmap_mode='r')
         for j in range(i+1,args.events):
             edges=shared_edges(bounds[i],bounds[j],args.bins)
@@ -81,7 +81,6 @@ def main():
         if time.perf_counter()-last_progress>30:
             settings.update(completed_pairs=offset,histogram_elapsed_s=time.perf_counter()-started)
             checkpoint();last_progress=time.perf_counter()
-            print(f'Histogram pairs: {offset:,}/{len(pairs):,}',flush=True)
     settings['histogram_s']=time.perf_counter()-started
     settings['explicitly_counted_pairs']=counted_pairs
     settings['exact_zero_bin_rejections']=len(pairs)-counted_pairs

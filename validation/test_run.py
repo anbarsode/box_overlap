@@ -1,9 +1,10 @@
-"""Verify saved-box jobs end to end, bounded samples, and original event IDs.
+"""Verify CSV jobs end to end, bounded samples, and original event names.
 
 Run in gw: python validation/test_run.py. Expected integrals use the independent
 exhaustive NumPy reference, not the pair finder or calculator under test.
 """
 from pathlib import Path
+import csv
 import json
 import os
 import sys
@@ -26,11 +27,20 @@ def test_saved_jobs():
         folder = Path(directory)
         samples, boxes = folder / 'samples', folder / 'boxes'
         samples.mkdir()
-        ids = np.arange(7, 13)
-        for number, event_id in enumerate(ids):
+        names = ['event-7', 'event-10', 'event-8', 'event-9', 'event-11', 'isolated']
+        catalogue = folder / 'posteriors.csv'
+        entries = []
+        for number, name in enumerate(names):
             # Intersections among the first five; the last is wholly isolated.
             offset = .2 * number if number < 5 else 30.
-            np.save(samples / f'event_{event_id}.npy', rng.normal(size=(1200, 5)) + offset)
+            path = samples / f'{name}.npy'
+            np.save(path, rng.normal(size=(1200, 5)) + offset)
+            entries.append((name, path.relative_to(folder)))
+        with catalogue.open('w', newline='') as output:
+            writer = csv.writer(output)
+            writer.writerow(['event_name', 'posterior_path'])
+            writer.writerows(entries)
+        box_list = folder / 'boxes.csv'
         real_load, references, peak = np.load, [], 0
         def track_load(*args, **kwargs):
             nonlocal peak
@@ -39,46 +49,40 @@ def test_saved_jobs():
             references.append(weakref.ref(array))
             peak = max(peak, sum(ref() is not None for ref in references))
             return array
-        with patch('bo.run.np.load', side_effect=track_load):
-            main(['boxes', '--samples', str(samples), '--output', str(boxes),
-                  '--start', '7', '--events', '6', '--n-centers', '2', '3',
+        with patch('bo.priors.np.load', side_effect=track_load):
+            main(['boxes', '--input', str(catalogue), '--output', str(box_list),
+                  '--outdir', str(boxes), '--n-centers', '2', '3',
                   '--ntrial', '2', '3', '--sort-dimensions', '2', '1', '--seed', '95'])
         assert peak == 1 and all(ref() is None for ref in references)
-        events = [load_event_boxes(boxes / f'event_{i}.boxes', (2, 1)) for i in ids]
+        with box_list.open(newline='') as source:
+            rows = list(csv.DictReader(source))
+        assert [row['event_name'] for row in rows] == names
+        assert [Path(row['posterior_path']) for row in rows] == [folder / p for _, p in entries]
+        events = [load_event_boxes(row['box_path'], (2, 1)) for row in rows]
         expected_pairs, expected_values = [], []
         for i in range(len(events)):
             for j in range(i + 1, len(events)):
                 value = reference_event(events[i], events[j])
                 if value > 0:
-                    expected_pairs.append([i, j]); expected_values.append(value)
+                    expected_pairs.append((names[i], names[j]))
+                    expected_values.append(value)
         assert len(expected_pairs) > 0
         for levels in (0, 1, 2, 3):
-            output = folder / f'overlap_{levels}'
-            # This stage must never load .npy sample files. event_ids is written, not read.
-            with patch('bo.run.np.load', side_effect=AssertionError('Unexpected sample loading')):
-                main(['overlaps', '--boxes', str(boxes), '--output', str(output),
-                      '--start', '7', '--events', '6', '--sort-dimensions', '2', '1',
-                      '--subdivisions', '0', str(levels), '--batch-events', '2'])
-            np.testing.assert_array_equal(np.load(output / 'event_ids.npy'), ids)
-            pairs, values = [], []
-            for path in sorted(output.glob('batch_*.npz')):
-                with np.load(path) as result:
-                    pairs.append(result['pairs']); values.append(result['overlap'])
-            np.testing.assert_array_equal(np.concatenate(pairs), expected_pairs)
-            np.testing.assert_allclose(np.concatenate(values), expected_values, rtol=1e-12)
-            settings = json.loads((output / 'settings.json').read_text())
-            assert settings['status'] == 'complete'
-            assert settings['pairs'] == len(expected_pairs)
-            assert settings['batches'] == 3
-        # Reusing an output folder must not silently leave stale batch files.
-        try:
-            main(['overlaps', '--boxes', str(boxes), '--output', str(output)])
-        except FileExistsError:
-            pass
-        else:
-            raise AssertionError('Existing output was silently mixed with new results')
-    print('Saved-job checks passed: one sample map, no sample reads in overlap stage, '
-          'correct IDs/pairs/integrals at all four levels')
+            output = folder / f'overlap_{levels}.csv'
+            # Pair calculations need only the box catalogue and its products.
+            with patch('bo.priors.np.load', side_effect=AssertionError('Unexpected sample loading')):
+                main(['overlaps', '--event-list', str(box_list), '--output-file', str(output),
+                      '--sort-dimensions', '2', '1', '--subdivisions', '0', str(levels),
+                      '--cache-events', '--hits-only'])
+            with output.open(newline='') as source:
+                pairs = list(csv.DictReader(source))
+            assert [(row['event1'], row['event2']) for row in pairs] == expected_pairs
+            np.testing.assert_allclose([float(row['BO']) for row in pairs], expected_values,
+                                       rtol=1e-12)
+            stats = json.loads(output.with_suffix('.settings.json').read_text())
+            assert stats['pairs'] == len(names)*(len(names) - 1)//2
+            assert stats['hits'] == len(expected_pairs)
+    print('CSV jobs passed: one sample map, saved-box-only overlap and exact named pairs')
 
 
 if __name__ == '__main__':

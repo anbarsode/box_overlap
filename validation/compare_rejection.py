@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import warnings
+from tqdm import tqdm
 for setting in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ.setdefault(setting, '1')
 import numpy as np
@@ -113,7 +114,7 @@ def main():
     metadata = hashlib.sha256()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', RuntimeWarning)
-        for i in range(n):
+        for i in tqdm(range(n), desc='Preparing event boxes'):
             path = folder/f'event_{i}.npy'
             info = path.stat()
             metadata.update(f'{i},{info.st_size},{info.st_mtime_ns}\n'.encode())
@@ -125,8 +126,6 @@ def main():
             start = time.perf_counter(); events.append(prepare_event(event))
             result['preparation_s'] += time.perf_counter()-start
             del samples, event
-            if (i+1) % 1000 == 0:
-                print(f'Generated {i+1} / {n} events', flush=True)
     collection = prepare_events(events)
     result.update(input_metadata_sha256=metadata.hexdigest(),
                   retained_probability_mean=float(np.mean(probabilities)),
@@ -139,18 +138,16 @@ def main():
         index = build_index(collection, subdivisions=(0, levels), block_order=(0, 1))
         row = dict(subdivisions=[0, levels], index_build_s=time.perf_counter()-start,
                    index_entries=index.entry_count, candidates=0, exact_pairs=0, find_s=0.)
-        digest = hashlib.sha256(); progress = time.perf_counter()
+        digest = hashlib.sha256()
         batches = iter(find_NvN_batches(index, args.batch_events))
-        for batch in range((n+args.batch_events-1)//args.batch_events):
+        n_batches = (n + args.batch_events - 1) // args.batch_events
+        for _ in tqdm(range(n_batches), desc=f'Checking {levels} subdivision levels'):
             start = time.perf_counter(); pairs = next(batches)
             row['find_s'] += time.perf_counter()-start
             row['candidates'] += index.last_candidate_count
             row['exact_pairs'] += len(pairs)
             digest.update(pairs.astype('<i8', copy=False).tobytes())
             del pairs
-            if time.perf_counter()-progress > 30:
-                print(f'{levels} levels: {row["exact_pairs"]:,} exact pairs so far', flush=True)
-                progress = time.perf_counter()
         row.update(bounds_rejection=1-row['candidates']/possible,
                    exact_rejection=1-row['exact_pairs']/possible,
                    exact_pairs_sha256=digest.hexdigest())

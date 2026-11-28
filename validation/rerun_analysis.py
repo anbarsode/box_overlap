@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+from tqdm import tqdm
 
 for setting in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ[setting] = '1'
@@ -46,10 +47,11 @@ def main():
               'input_metadata_sha256': input_digest(dataset, args.events)}
     output = folder / 'review_checks.json'
     commands = [['-m', 'bo.build_overlap'], ['-m', 'validation.histogram_overlap'],
+                ['-m', 'validation.test_catalog'], ['-m', 'validation.test_likelihood_delay'],
                 ['validation/test_histogram.py'], ['validation/test_analysis_fits.py']]
     commands += [[f'validation/{name}'] for name in
                  ('test_event_boxes.py', 'test_overlap.py', 'test_pair_finder.py',
-                  'test_sample_streaming.py', 'test_run.py')]
+                  'test_sample_streaming.py', 'test_run.py', 'test_paired.py')]
     commands += [
         ['validation/rejection_study.py', '--events', str(args.study_events)],
         ['validation/compare_rejection.py', '--events', str(args.events),
@@ -63,8 +65,8 @@ def main():
     ]
     log_folder = folder / 'analysis_logs'
     log_folder.mkdir(exist_ok=True)
-    for number, command in enumerate(commands):
-        print(f'Starting job {number+1}/{len(commands)}: {" ".join(command)}', flush=True)
+    for number, command in enumerate(tqdm(commands, desc='Validation jobs')):
+        tqdm.write(f'Starting {" ".join(command)}')
         started = time.perf_counter()
         # Mirror complete output into a log while keeping live progress visible.
         log = log_folder / f'job_{number:02d}.log'
@@ -72,7 +74,8 @@ def main():
             process = subprocess.Popen([sys.executable, '-u', *command], cwd=ROOT,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             for line in process.stdout:
-                destination.write(line); destination.flush()
+                destination.write(line)
+                destination.flush()
                 print(line, end='', flush=True)
             code = process.wait()
         result['jobs'].append({'command': [sys.executable, *command], 'exit_code': code,

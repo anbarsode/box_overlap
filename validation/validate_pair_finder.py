@@ -2,7 +2,8 @@
 
 Run with gw Python: python validation/validate_pair_finder.py
 All available events are processed by default. Figures are JPG at 200 dpi. Measured
-box-generation times exclude file opening but include mapped sample reads; their prefix sums give the total work
+box-generation times exclude file opening but include mapped sample reads.
+Their prefix sums give the total work
 for each N. Tree building, pair finding and overlap accumulation are timed
 separately. Output size and dataset geometry influence scaling. Raw samples are
 read one event at a time for generation and at most two events at a time for
@@ -125,7 +126,8 @@ def main():
     events, prepared, generation, preparation, probabilities = [], [], [], [], []
     settings = {'ntrial': list(args.ntrial), 'subdivisions': list(args.subdivisions),
                 'dataset_events': total, 'batch_events': args.batch_events,
-                'histogram_bins': None if args.skip_histograms else args.histogram_bins, 'seed': '91 + event index',
+                'histogram_bins': None if args.skip_histograms else args.histogram_bins,
+                'seed': '91 + event index',
                 'status': 'running', 'block_order': [0, 1]}
     (out/'settings.json').write_text(json.dumps(settings, indent=2)+'\n')
     with warnings.catch_warnings():
@@ -147,7 +149,8 @@ def main():
             if (i+1) % 1000 == 0:
                 print(f'Built {i+1} / {total} events', flush=True)
     if not args.timings_only:
-        intersection_plot(events[:100], events[100:101], [100], out/'100v1.jpg', plt, args.subdivisions)
+        intersection_plot(events[:100], events[100:101], [100], out/'100v1.jpg', plt,
+                          args.subdivisions)
         intersection_plot(events[:100], events[100:105], list(range(100,105)),
                           out/'100v5.jpg', plt, args.subdivisions)
         # Cross-set calculation uses many prefiltered 1vN calls, as prescribed.
@@ -194,11 +197,13 @@ def main():
     sizes=np.unique(np.geomspace(2,total,20).astype(int))
     generation=np.cumsum(generation); preparation=np.cumsum(preparation)
     headers=['N','box_generation_s','preparation_s','index_build_s','find_NvN_s',
-             'overlap_NvN_s','find_1vN_s','overlap_1vN_s','NvN_pairs','1vN_hits','NvN_candidates','candidate_rejection','pair_rejection','index_entries']
+             'overlap_NvN_s', 'find_1vN_s', 'overlap_1vN_s', 'NvN_pairs', '1vN_hits',
+             'NvN_candidates', 'candidate_rejection', 'pair_rejection', 'index_entries']
     measurements=[]
     for n in sizes:
         start=time.perf_counter(); collection=prepare_events(prepared[:n])
-        index=build_index(collection, subdivisions=args.subdivisions); index_time=time.perf_counter()-start
+        index = build_index(collection, subdivisions=args.subdivisions)
+        index_time = time.perf_counter() - start
         find_all, overlap_all, pair_count, candidates = 0., 0., 0, 0
         batches = iter(find_NvN_batches(index, args.batch_events))
         progress = time.perf_counter()

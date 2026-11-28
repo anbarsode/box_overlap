@@ -184,7 +184,7 @@ consolidation work. Exact pairs and integrals remain invariant. Single-job wall
 times are subject to host/cache variation; they do not establish a universal
 optimal group count. Earlier dataset numbers are superseded by these results.
 
-[Consolidated report](report.md) · [Run instructions](../RUNNING.md)
+[Consolidated report](report.md) · [Run instructions](../README.md)
 '''))
     started = time.perf_counter()
     NotebookClient(notebook, timeout=180, kernel_name='python3',
@@ -404,7 +404,8 @@ def write_report(result, checks, study, settings, timings, histogram):
         f'For measured datasets, S is the measured positive box pair count. '
         f'Beyond 10,000 events, the rejection fraction 1-S/M is held fixed at '
         f'{comparison["extrapolated_rejection_fraction"]:.9%}, the largest measured '
-        'dataset fraction. These curves use assumed PO2.0 costs, not PO2.0 timing measurements.', '',
+        'dataset fraction. These curves use assumed PO2.0 costs, '
+        'not PO2.0 timing measurements.', '',
         '| N | PO2.0 (s) | hybrid (s) |', '| ---: | ---: | ---: |']
     for n in (10000,100000,1000000,10000000,100000000):
         lines.append(f'| {n:,} | {comparison["PO2.0_predicted_seconds"][str(n)]:.6g} | '
@@ -455,7 +456,7 @@ def write_report(result, checks, study, settings, timings, histogram):
         'Run from the project root with the `gw` environment:', '', '```bash',
         'python validation/rerun_analysis.py --events 10000 --study-events 1000',
         '```', '',
-        'The [run guide](../RUNNING.md) explains production box generation, saved-box '
+        'The [run guide](../README.md) explains production box generation, saved-box '
         'reuse, overlap batches and all settings. The [API documentation](../bo/README.md) '
         'describes algorithms and the binary format.', '',
         'Measurements: `comparison_results/comparison.json`, `comparison.csv`, '

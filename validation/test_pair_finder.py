@@ -4,7 +4,8 @@ import sys
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bo import (BoxSet, EventBoxes, build_index, find_1vN, find_NvN,
-                make_event_boxes, overlap_NvN_pairs, prepare_events, find_NvN_batches, partition_bounds, find_candidate_1vN)
+                make_event_boxes, overlap_NvN_pairs, prepare_events, find_NvN_batches,
+                partition_bounds, find_candidate_1vN)
 
 
 def intersects(a, b):
