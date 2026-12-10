@@ -60,8 +60,10 @@ micromamba run -n gw python -m bo.run boxes \
 
 The intrinsic coordinates are log-base-10 chirp mass, log-base-10 mass ratio,
 and effective spin. The sky coordinates are right ascension in radians and
-the sine of declination. Use one coordinate convention and the same population
-grid for each catalogue and weighted pair job.
+the sine of declination. Each trial for a block containing RA draws a random
+phase. The winning boxes are stored in the common RA frame, splitting any box
+that crosses zero. Regenerate any existing box catalogue to use the periodic
+fit. Use the same population grid for each catalogue and weighted pair job.
 
 The PE correction assumes uniform detector-frame component masses within
 their PE bounds, isotropic spin directions, and a uniform spin magnitude up to

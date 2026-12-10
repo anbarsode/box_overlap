@@ -35,6 +35,16 @@ retained fractions, and the remaining densities keep their original
 normalization. Independent random streams keep the trial settings for one
 block from changing the grid draws for the other.
 
+For a block containing right ascension, draw an origin from a uniform phase
+relative to the first posterior sample in each trial. Fit the boxes in
+$\alpha'=(\alpha-\phi)\bmod 2\pi$ and use the same minimum-volume criterion
+(minimum area for the sky block). After choosing the winning trial, rotate its
+boxes back to the common RA frame. Split a box that crosses zero at the boundary
+between $0$ and $2\pi$ and keep the original density in both pieces. Their
+volumes sum to the original volume, so the split preserves the retained
+probability. The CLI applies this to the coordinate named `ra`. In Python, pass
+`ra_index` to `make_event_boxes` or `ra_axis` to `make_box_trials`.
+
 Only the winning boxes are packed and sorted. In the binary file, the header
 stores coordinate names, block sizes, order, retained probability, the scoring
 model identity, the unlensed intrinsic integral, and the median arrival time when supplied. The header is an
@@ -116,7 +126,10 @@ without checking them individually. A box catalogue with no positive unlensed
 integral for an event cannot yield a finite Bayes factor and exits with an error.
 
 To score weighted boxes through Python, load one population file with
-PopulationPrior from bo.priors and pass it to overlap_scores or prepare_events.
+`PopulationPrior` from `bo.priors`. Pass it as `population_prior` to
+`overlap_scores` for the individual factors or `overlap_1v1` for their
+product. For repeated calculations, prepare the boxes once with the shared
+prior using `prepare_event` or `prepare_events`.
 
 ## Delay factor
 

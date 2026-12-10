@@ -58,9 +58,10 @@ def prepare_events(events, population_prior=None):
     return core.PreparedEvents([prepare_event(event, population_prior) for event in events])
 
 
-def overlap_1v1(event_a, event_b) -> float:
-    """Return the weighted overlap of two events, checking the first block first."""
-    return _core().overlap_1v1(prepare_event(event_a), prepare_event(event_b))
+def overlap_1v1(event_a, event_b, *, population_prior=None) -> float:
+    """Return the overlap product, using the shared prior for weighted boxes."""
+    return _core().overlap_1v1(prepare_event(event_a, population_prior),
+                              prepare_event(event_b, population_prior))
 
 
 def overlap_NvN(events) -> np.ndarray:

@@ -89,6 +89,7 @@ def generate_catalog(args):
     # Keep partial boxes beside their destination so publication uses a rename.
     outdir.parent.mkdir(parents=True, exist_ok=True)
     columns = params if not args.arrival_time or 'geocent_time' in params else (*params, 'geocent_time')
+    ra_index = params.index('ra') if 'ra' in params else None
     with TemporaryDirectory(dir=outdir.parent, prefix=f'.{outdir.name}-') as temp:
         stage = Path(temp) / 'boxes'
         stage.mkdir()
@@ -107,7 +108,8 @@ def generate_catalog(args):
                     try:
                         event = make_event_boxes(samples[:, :len(params)], n_centers=args.n_centers,
                                                  ntrial=args.ntrial, block_dimensions=dimensions,
-                                                 rng=np.random.default_rng([args.seed, i]))
+                                                 rng=np.random.default_rng([args.seed, i]),
+                                                 ra_index=ra_index)
                     except ValueError as error:
                         raise ValueError(f'{path}: {error}') from error
                     event.params, event.model = params, model
