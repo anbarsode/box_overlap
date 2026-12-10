@@ -41,4 +41,7 @@ def likelihood_weights(event, params, spin_max=1.):
     prior = intrinsic_pe_prior(mass, ratio, spin, spin_max)
     if np.any(~np.isfinite(prior) | (prior <= 0)):
         raise ValueError('Intrinsic box centers must be inside the PE prior')
-    event.likelihood = block.density / prior
+    density = block.density / prior
+    if not np.isfinite(density).all() or np.any(density <= 0):
+        raise ValueError('The PE correction produced an invalid intrinsic box density')
+    block.density[:] = density

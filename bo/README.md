@@ -1,284 +1,138 @@
-# Probability boxes and overlaps
+# From posterior samples to pair scores
 
-The reusable implementation is in `bo`; demonstrations and tests are in
-`validation`. See [README.md](../README.md) for complete commands and parameter
-examples, and [the consolidated report](../validation/report.md) for measurements,
-validation and scope. All demonstrations are in `validation/playground.ipynb`.
+## File guide
 
-## Density construction
-
-`make_event_boxes(samples, n_centers=(4,8), rng=None, sort_dimensions=(0,0),
-block_dimensions=(3,2), ntrial=None)` splits consecutive sample columns into two
-independent blocks. A trial picks sample rows without replacement. Each coordinate
-uses sorted unique selected values and midpoint separators. Assigning samples to
-cells requires only the interior separators. Bounds come from the samples in each
-occupied cell, including those at the outer edges.
-The Cartesian grid is represented by occupied cells only. Cells with zero or one
-sample are discarded; every other cell shrinks to its contained samples' bounds.
-
-For a box containing `n_B` of the original `N` samples and volume `V_B`,
-
-$$p_B=\frac{n_B}{N V_B},\qquad
-P_{\rm block}=\sum_B p_B V_B=\frac{N_{\rm retained}}{N}.$$
-
-The event attribute `retained_probability` is the product of block probabilities.
-Loss above 0.1% emits a warning. Mass is never renormalized. Zero-volume retained
-boxes produce inf/NaN deliberately; no volume floor or singleton merger is used.
-Final boxes have disjoint interiors because they remain inside separate grid cells.
-Their lower-dimensional projections can overlap.
-
-`make_box_trials(samples, n_centers, ntrial=None, rng=None, sort_dimension=0,
-weight_function=None)` selects the trial minimizing the sum of shrunken box volumes.
-Defaults depend on dimension: five in 3D, ten in 2D, one otherwise. Ties keep the
-first trial. `BoxTrials` exposes `boxes`, selected sample `centers`, one scalar
-`hypervolumes` value per trial and zero-based `selected_trial`.
-
-`make_boxes(samples, centers, weight_function=None, sort_dimension=0)` constructs
-one grid from explicit centers. Optional weights accept an `(n_boxes,d)` array of
-final geometric centers and return one value per box. Trials evaluate weights only
-on the winner. Box generation uses weights of one in the legacy weight column.
-
-## Stored objects
-
-| Object or parameter | Meaning |
+| File | What it does |
 | --- | --- |
-| `BoxSet.lower`, `.upper` | Float64 arrays `(n_boxes,d)`; bounds of one block. |
-| `.density`, `.weight` | Float64 arrays `(n_boxes,)`; constant density and center weight. |
-| `.sort_dimension` | Local zero-based coordinate for lower-bound sorting; default 0. |
-| `.dimension`, `.n_boxes` | Coordinate count and retained box count. |
-| `.retained_probability` | Sum of density times volume for this block. |
-| `.rows()` | New packed array `[lower[d], upper[d], density, weight]`. |
-| `EventBoxes.blocks` | Two BoxSets, in the same order as consecutive sample blocks. |
-| `EventBoxes.retained_probability` | Saved joint retained probability; does not include weights. |
+| `run.py` | Reads the job settings for prior fitting, box generation, geometry checks, scoring and planning pair blocks. |
+| `catalog.py` | Reads named catalogue rows, counts unlensed population samples in event boxes, converts posteriors into boxes one event at a time, and publishes the catalogue and box directory. |
+| `event_boxes.py` | Draws candidate grids, selects a trial for each block, and reads and writes packed box rows. |
+| `priors.py` | Reads NumPy, Feather and Bilby inputs. Derives coordinates from stored samples and fits the lensed grid and saves the unlensed population samples. |
+| `pe_prior.py` | Evaluates the intrinsic PE prior and divides the posterior density by it at each box center. |
+| `pair_jobs.py` | Resolves the requested row pairs and processes them in bounded blocks. Writes the pair list, scores when requested, and timing and count summaries. |
+| `overlap.py` | Prepares boxes for C++ and exposes the Python geometry and scoring operations. |
+| `overlap_core.cpp` | Validates and copies packed rows, counts samples in boxes, builds the pair index, and integrates exact intersections. |
+| `time_delay.py` | Builds the lensed and unlensed delay distributions on a shared grid and evaluates their ratio. |
+| `build_overlap.py` | Builds the Python extension with the active interpreter's headers. |
+| `__init__.py` | Sets numerical-library thread defaults and exposes the Python API. |
 
-`BoxSet` orders bounds, densities and weights together. All events in a calculation
-must have the same dimensions and sorting coordinates. `prepare_event(event)` owns
-a C++ snapshot, inverse volumes and global bounds. `prepare_events(events)` makes
-a reusable collection. Already prepared inputs pass through. Reprepare after editing
-Python arrays; snapshots do not track those edits.
+## Boxes and pair geometry
 
-## Exact integral over the box model
+Split each posterior sample into the intrinsic and sky blocks. For each block
+and trial, draw rows without replacement. Midpoints between consecutive distinct
+selected coordinates define the grid separators. Assign all samples to cells,
+then shrink each occupied cell to the minimum and maximum of the samples
+assigned to it. This preserves disjoint interiors. Discard cells containing
+one sample or having zero volume. A retained box with volume \(V_B\) and
+\(n_B\) of the \(N\) input samples has density \(p_B=n_B/(NV_B)\).
 
-For boxes A and B, let
+Choose the trial with the smallest sum of retained box volumes among those
+discarding less than 0.1% of the block's samples. If no trial qualifies,
+draw a second set of trials with the same settings. If that also fails, stop
+with an error. This cutoff is applied to each
+block separately. The joint retained probability is the product of the two
+retained fractions, and the remaining densities keep their original
+normalization. Independent random streams keep the trial settings for one
+block from changing the grid draws for the other.
 
-$$v=\prod_k\max(0,\min(u_{Ak},u_{Bk})-\max(l_{Ak},l_{Bk})).$$
+Only the winning boxes are packed and sorted. In the binary file, the header
+stores coordinate names, block sizes, order, retained probability, the scoring
+model identity, the unlensed intrinsic integral, and the median arrival time when supplied. The header is an
+eight-byte magic value, a little-endian 32-bit JSON byte count, and the JSON
+bytes. Two blocks of little-endian float64 rows follow. A row contains lower
+coordinates, upper coordinates, density, and weight. The separate population file is loaded
+once per weighted scoring job. Its identity is checked against the boxes, and
+scoring loads the lensed grid without loading the unlensed sample array.
 
-For positive v, the effective weight prescribed by volume fractions is
+Cross and within-list jobs build a bounding-volume hierarchy over the right
+block of events. By default, the index uses one enclosing bound per block.
+With subdivisions, each event block is split into groups of
+whole boxes. Each split tries center-ordered cuts and chooses the one that
+minimizes the sum of the two enclosing volumes. The index stores enclosing
+bounds for the combinations of groups from both blocks. After an index
+query, C++ checks each unique candidate for a positive-width intersection in
+every coordinate of each block. Contact at a boundary is insufficient. Dot
+pairing directly checks each corresponding pair. Candidate counts are returned
+with the hits from the same call.
 
-$$w_{AB}=\frac{(v/V_A)w_A+(v/V_B)w_B}{v/V_A+v/V_B}
-=\frac{w_A/V_A+w_B/V_B}{1/V_A+1/V_B}.$$
+## Intrinsic and sky factors
 
-Sum `v*p_A*p_B*w_AB` over intersecting boxes to get a block integral. The full
-event integral is the product of its two block integrals. This implements unit or
-separable block weights; a general weight coupling both blocks is not represented.
-Touching boundaries contribute zero. No normalization by retained probability occurs.
+For raw posterior overlaps, integrate the two piecewise-constant densities in
+each block and multiply the results. A box intersection contributes its
+volume times the product of its densities. The Python functions
+`find_1vN`, `find_NvN_batches`, and `find_paired` expose the geometry check.
+`overlap_scores(a, b)` returns both component values and their product even
+when one component is zero. The production pair table lists the geometry hits, so
+every row with a component score contains a calculated value.
 
-The C++ loops sweep boxes sorted by one lower-bound coordinate, reject disjoint
-overall bounds, skip a rejected prefix and stop at a sorted lower bound beyond the
-current upper bound. Other coordinates reject immediately on nonpositive width.
-Upper bounds need not be sorted; the loop does not skip arbitrary boxes permanently.
-No individual-box BVH is used. Worst-case box work remains quadratic in box counts.
-The usual 2D and 3D blocks sorted on their first axis use the same sweep with the
-dimension and axis fixed at compile time. Other layouts use the general sweep.
+For Bayes-factor boxes define \(q_i(x)=p_i(x)/\pi_{\rm PE,i}(x)\) for the
+intrinsic coordinates \(x\). The mass prior is uniform in detector-frame
+component masses inside their bounds. If \(q=m_2/m_1\) and \(\mathcal M\)
+is chirp mass, the Jacobian in \((\log_{10}\mathcal M,\log_{10}q)\) is
+\((\ln 10)^2 q m_1^2\). The spin prior is the convolution of the two
+isotropic spin projections. For a magnitude uniform on \([0,A]\), the
+projection has density \(\ln(A/|z|)/(2A)\) for \(|z|<A\). Use the PE
+density at the box center. The event-wide normalization cancels in the
+intrinsic factor.
 
-| Function | Inputs and result |
-| --- | --- |
-| `overlap_1v1(a,b)` | Events or prepared events; one float. |
-| `overlap_1vN(event,others)` | Caller-filtered events; vector in `others` order. |
-| `overlap_NvN_pairs(events,pairs)` | Integer `(K,2)` zero-based indices; K integrals, preserves order/duplicates. |
-| `overlap_NvN(events)` | Dense symmetric `(N,N)` matrix including self integrals; use only small sets. |
+With intrinsic population densities \(h_L,h_U\) and sky posterior densities
+\(s_i\) in \(r=(\alpha,\sin\delta)\), the factors are
 
-Integration always checks block 0 first and skips block 1 when its integral is zero.
+\[
+IO=\frac{\int q_1q_2h_L\,d^3x}
+          {(\int q_1h_U\,d^3x)(\int q_2h_U\,d^3x)},\qquad
+SO=4\pi\int s_1s_2\,d^2r,\qquad BO=IO\,SO .
+\]
 
-## Geometry selection and enclosing partitions
+The sky factor divides by the isotropic density \(1/(4\pi)\). For two
+uniform sky posteriors it is one. See
+[Haris et al. (2018), posterior overlap](https://arxiv.org/abs/1807.07062) and
+[Barsode et al., PO2.0](https://arxiv.org/abs/2412.01278).
 
-`build_index(events, subdivisions=(0,3), block_order=(0,1))` builds a balanced
-bounding-volume tree over enclosing partitions. Each subdivision level bisects every
-splittable group of **whole boxes**. For each coordinate, sort box centers and examine
-all cuts, minimizing the sum of the two children's enclosing hypervolumes. This is
-a local greedy criterion. The final groups shrink to tight bounds of their complete
-member boxes. Enclosing bounds may overlap, while original density boxes stay intact.
+The lensed fit smooths counts on a rectangular grid with a Gaussian, adds one
+count to each bin, and normalizes the density on the grid. Between bin centers,
+the scorer uses trilinear interpolation. The terminal values extend to the grid
+edges, and the scorer uses the count floor beyond the grid. For each pair,
+evaluate the lensed density at the midpoint of each box intersection.
 
-Zero levels uses one global block bound; L levels gives at most `2**L` groups.
-When both blocks are split, their group combinations multiply tree entries.
-Duplicate event hits are sorted and consolidated before exact geometry checks.
-The default checks the first (normally 3D) block first in tree coordinates and exact
-checks. `block_order=(1,0)` reverses detection order, preserving exact results.
+The unlensed calculation counts population samples inside each event's
+intrinsic boxes. Let \(C_B\) be the number inside box \(B\), \(N_U\) the total
+number of unlensed samples, and \(D\) the rectangle spanning both population
+samples. A uniform component over \(D\) keeps the previous pseudocount weight
+\(K\), equal to the number of bins in the lensed grid. The unlensed probability
+of the box is
 
-| Function or setting | Meaning |
-| --- | --- |
-| `find_1vN(event,index)` | Sorted event positions intersecting in both blocks; can include the indexed query itself. |
-| `find_NvN(index)` | Unique `(i,j)` pairs, `i<j`, sorted; excludes self pairs. |
-| `find_NvN_batches(index,batch_events=64)` | Successive first-index ranges; consume before the next batch. |
-| `find_candidate_1vN(event,index)` | Unique coarse candidates before exact box tests. |
-| `partition_bounds(event,block=1,subdivisions=3)` | Inspection rows `[lower,upper]`; original density boxes are unchanged. |
-| `index.entry_count` | Number of enclosing combinations stored in the tree. |
-| `index.last_candidate_count` | Unique candidate count in the latest within-set call/batch. |
+\[
+P_U(B)=\frac{C_B+K\,\operatorname{Vol}(B\cap D)/\operatorname{Vol}(D)}
+             {N_U+K}.
+\]
 
-Finders can also take event collections and build the default index. Supply an explicit
-index to reuse it or control parameters. Passing an existing index to `build_index`
-returns it with its original settings; rebuild from events to change settings.
-Pair finding uses geometry, not weights/density: zero/signed weights can make a
-selected pair's integral zero. Use separate detection and full collections in identical
-order to select high-density subsets, then integrate all full boxes of selected events.
-Cached within-list CSV jobs reuse the enclosing partitions already stored in the
-index. Each row sends the selected pairs to the C++ calculator in one call.
+The denominator includes every unlensed sample, even those outside all the
+event's boxes. Those samples have zero event likelihood in the approximation.
+The event stores \(\sum_B q_B P_U(B)\), where \(q_B\) is the likelihood density in
+the box. A median-split tree over the unlensed samples counts points in each
+box. It skips disjoint nodes and counts all the points in an enclosed node
+without checking them individually. A box catalogue with no positive unlensed
+integral for an event cannot yield a finite Bayes factor and exits with an error.
 
-The C++ code is serial and releases Python's interpreter lock. Reuse an index
-sequentially: its latest-call counter is mutable and shared concurrent calls are not
-supported. Empty results have shapes `(0,)` or `(0,2)` as appropriate.
+To score weighted boxes through Python, load one population file with
+PopulationPrior from bo.priors and pass it to overlap_scores or prepare_events.
 
-## Binary format
+## Delay factor
 
-`save_event_boxes(path,event)` writes BXOV2, without Python serialization.
-`load_event_boxes(path,sort_dimensions=(0,0))` restores and sorts it. Sorting coordinates
-are **not** saved in the binary format; preserve them in job settings.
+Use the absolute difference of the two median PE arrival times. The lensed
+histogram uses log-spaced bins over the sampled lensed range and is smoothed
+there. The two models share a grid extending from zero to the longer of the
+lensed and unlensed ranges. The code adds bins outside the fitted lensed range
+as needed. If the extra range is much wider than the lensed range, the extra
+bins can be coarser.
 
-The 32-byte little-endian header is `struct <8sIIIId`:
-
-| Field | Type |
-| --- | --- |
-| `BXOV2` followed by three zero bytes | `char[8]` |
-| `d0,n0,d1,n1` | four `uint32_t` |
-| event retained probability | `float64` |
-
-It is followed by `n0` rows of `2*d0+2` float64 values and `n1` rows of `2*d1+2`
-values. Rows contain lower coordinates, upper coordinates, density, weight, in that
-order. Total size is `32 + 8*(n0*(2*d0+2)+n1*(2*d1+2))` bytes. C++ readers must
-interpret the byte layout rather than assuming a native padded struct.
-
-## Prior-weighted integrals
-
-The intrinsic coordinates are `log10_chirp_mass`, `log10_mass_ratio` and `chi_eff`.
-The sky coordinates are `ra` and `sin_dec`. For intrinsic density $p_i$, sky
-density $s_i$, and prior densities $h_L$ and $h_U$, the scores are
-
-$$
-IO = \frac{\int p_1 p_2 h_L\,d^3x}
-          {(\int p_1 h_U\,d^3x)(\int p_2 h_U\,d^3x)},\qquad
-SO = \frac{\int s_1 s_2\,d^2r}{4\pi},\qquad BO=IO\,SO.
-$$
-
-Both prior histograms use a common rectangular grid spanning their sample extrema.
-Convolve the counts with a Gaussian of width one bin, add one count per bin, then
-divide by the total count times the bin volume. Interpolate linearly between bin
-centers along each coordinate and extend the terminal bins to the grid edges. Prior
-lookups outside the grid use its floor as a numerical approximation in that region.
-
-For each box, let $t$ be the normalized coordinate of a point relative to the
-center, with the box corners at $t_k=\pm1$. Let `r = max(abs(t))`. Interpolate the
-four face values bilinearly at `t/r`, then take a linear blend of that value and the
-center value with weights `r` and `1-r`. The mean of this interpolant across the
-whole box is one quarter of the center value plus three quarters of the mean of the
-eight vertex values. Multiply this mean for $h_U$ by the posterior probability in
-each box to obtain each denominator.
-
-For intersecting boxes, evaluate both $h_L$ interpolants at the center of their
-intersection. Average these two values with the same inverse-volume weights as
-in the original integral. Multiply by the intersection volume and both posterior
-densities and sum over intersections for the numerator.
-
-`overlap_scores(a, b)` returns `(IO, SO, BO)`. With the unit-prior setting, or
-explicit prior arrays of ones, the two block integrals use the original convention
-without denominator or sky normalization, reproducing the original overlap as their
-product. The CSV pair jobs run the geometry check first and calculate these integrals
-only when both blocks intersect.
-
-For a comparison on the same boxes, `overlap_scores(a, b, unit_intrinsic=True)`
-sets the intrinsic intersection weight to one and omits the two HU integrals.
-It still divides the sky overlap by $4\pi$. The CLI option is
-`--unit-intrinsic-priors`.
-
-Files with bundled priors have magic `BXOV3` followed by three zero bytes. Their
-header and ordinary rows match BXOV2. After both blocks, each intrinsic box stores
-18 little-endian float64 values, first for $h_L$, then $h_U$. For each prior, the
-first entry is the box center and the next eight are vertices in the order defined
-by the bit mask for upper coordinates, with coordinate zero in the least significant
-bit. An intrinsic row and its prior values are reordered together if loaded with a
-different sort coordinate.
-
-### PE prior correction
-
-Write $q=m_2/m_1$ and $\mathcal M=m_1q^{3/5}(1+q)^{-1/5}$. At fixed $q$,
-$\partial m_1/\partial\mathcal M=m_1/\mathcal M$. The determinant for
-$(\mathcal M,q)\mapsto(m_1,m_2)$ is therefore $m_1^2/\mathcal M$.
-For $x=\log_{10}\mathcal M$ and $y=\log_{10}q$, the uniform component-mass
-prior gives a density proportional to $(\ln 10)^2 q m_1^2$ in $(x,y)$.
-This holds inside the PE mass bounds. The overall normalization cancels
-from IO.
-
-For a spin magnitude uniform on $[0,A]$, with an isotropic direction, the
-aligned projection $z$ has conditional density $1/(2a)$ on $[-a,a]$ at
-fixed magnitude $a$. Averaging over $a$ gives
-$f_A(z)=\ln(A/|z|)/(2A)$ for $|z|<A$. Let $a_q=1/(1+q)$ and $b_q=q/(1+q)$.
-The conditional effective spin density is
-
-$$
-f(\chi_{\rm eff}\mid q)=\frac{1}{a_q}
-\int_{-A}^{A} f_A(z_2) f_A\left(\frac{\chi_{\rm eff}-b_qz_2}{a_q}\right)\,dz_2 .
-$$
-
-The quadrature splits at the projected-spin singularities and clips to
-the common support of the two factors. Multiplying this density by the
-mass Jacobian gives the intrinsic PE density up to a constant. The spin
-bound affects this marginal throughout its support and defaults to $A=1$.
-
-The likelihood value for an intrinsic box is its posterior density divided
-by the PE density at its center. The event evidence and the mass-prior
-normalization cancel between the numerator and the two denominators. To
-calculate likelihood IO, use these preweighted values in the density slots
-of the existing overlap calculator. The geometry, sky block and population
-prior interpolation use their original box data.
-
-`BXOV4` keeps the BXOV2 header and ordinary rows, followed by any BXOV3
-population prior values and the optional likelihood values (one float64
-per intrinsic box). Its final three float64 values mark whether population
-priors and likelihood values are present and give the median arrival time in
-GPS seconds. A NaN arrival time represents a box file with no saved time.
-
-### Time-delay ratio
-
-For two median PE arrival times, let $d=|t_2-t_1|$. Smooth the histogram of
-lensed $\log_{10}d$ with a one-bin Gaussian, add one count per bin and normalize.
-The grid extends through the observing window if it exceeds the largest sampled
-lensed delay, so long delays use the smoothed tail or the count floor.
-Convert the interpolated histogram density to a density in seconds by
-dividing by $d\ln 10$. The lensed density is zero outside its histogram edges.
-
-For the empirical unlensed model, smooth and normalize the arrival-time
-histogram and take its autocorrelation. The absolute delay density is
-$2\int p(t)p(t+d)\,dt$ for $d\ge0$. For a piecewise constant arrival density
-with bin spacing $h$ and bin probabilities $p_i$, this is
-$2\sum_i p_i p_{i+k}/h$ at $d=kh$, with linear interpolation between grid lags.
-The homogeneous Poisson option conditions on two events in a window of duration
-$T$ and gives the triangle $2(T-d)/T^2$ for $0\le d\le T$.
-RLU divides the lensed density by the unlensed density in the same units.
-A positive lensed density at an impossible background delay gives an infinite ratio.
-
-## Connected or otherwise known matching pairs
-
-`find_paired(events1, events2)` returns a Boolean array: element i checks only
-`events1[i]` against `events2[i]`. `overlap_paired(events1, events2)` returns the
-corresponding weighted integral array, including zero values. Both sets must
-have equal lengths. Lists of `EventBoxes` or reusable `PreparedEvents` work.
-These methods perform N comparisons for N pairs; they do not generate a cross
-product and do not build a BVH or partition index.
-
-The final geometry rule is identical to indexed finding: at least one
-positive-volume box intersection in **each** block. Wall contact is excluded.
-The first block is checked first. Densities and weights do not affect detection;
-a pair with zero weights can pass detection but have a zero integral. Integral
-calculation reuses the existing effective-weight equation and sorted box sweep.
-Detection and integration stay separate so that selected detection boxes can be
-used for finding, with full density boxes used for integrals.
-
-```python
-from bo import find_paired, overlap_paired, prepare_events
-left = prepare_events(events1)
-right = prepare_events(events2)
-mask = find_paired(left, right)
-values = overlap_paired(left, right)
-```
-
-For very large collections, call these functions on successive equal-length
-batches. Neither function loads raw sample files.
+The empirical background autocorrelates the smoothed arrival-time histogram.
+For a uniform observing window of duration \(T\), the Poisson background
+conditional on two draws is \(2(T-d)/T^2\) for \(0\le d\le T\). Integrate either
+background model over each shared bin. Scale the resulting masses to the number
+of empirical arrival samples, or to the number of lensed delay samples for the
+analytic Poisson model. Add one count per bin to both models and normalize.
+Within a bin the common bin width cancels in the ratio \(RLU\). Delays beyond
+the shared grid use the last bin's ratio. The resulting `BLU = BO * RLU` uses
+the intrinsic, sky, and delay factors modeled by the box calculation.

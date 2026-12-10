@@ -19,34 +19,34 @@ def _core():
     return _overlap
 
 
-def prepare_event(event: EventBoxes, *, likelihood=False):
-    """Return a C++ snapshot of an EventBoxes or an already prepared event.
+def prepare_event(event: EventBoxes, population_prior=None):
+    """Copy box rows into C++ and cache their volumes and bounds.
 
-    Bounds, densities and weights are copied; inverse volumes and global bounds
-    are cached. Reuse the snapshot for many comparisons. Editing Python arrays
-    does not update it. Empty blocks are supported and never geometrically match.
+    Weighted scoring needs the same PopulationPrior in both prepared events.
+    Geometry only needs the boxes and their metadata.
     """
     core = _core()
     if isinstance(event, core.PreparedEvent):
-        if likelihood:
-            raise ValueError('Likelihood preparation requires saved box weights')
         return event
     a, b = event.blocks
-    intrinsic = a.rows()
-    if likelihood:
-        if event.likelihood is None:
-            raise ValueError('Likelihood IO requires boxes created with --pe-prior')
-        # Substitute the preweighted box values in the usual density slot.
-        intrinsic[:, -2] = event.likelihood
-    return core.PreparedEvent(intrinsic, b.rows(), a.sort_dimension, b.sort_dimension, event.prior)
+    coordinates = repr((event.params, event.model)) if event.params is not None else ''
+    grid = None
+    if population_prior is not None:
+        if event.model is None or not event.model.startswith(population_prior.identity + ':'):
+            raise ValueError('Event boxes were generated with a different population prior')
+        grid = population_prior.lensed_grid
+    mass = 0. if event.unlensed_mass is None else event.unlensed_mass
+    return core.PreparedEvent(a.rows(), b.rows(), a.sort_dimension, b.sort_dimension,
+                              mass, coordinates, grid)
 
 
-def overlap_scores(event_a, event_b, *, unit_intrinsic=False):
-    """Return intrinsic overlap, sky overlap and their product."""
-    return _core().overlap_scores(prepare_event(event_a), prepare_event(event_b), unit_intrinsic)
+def overlap_scores(event_a, event_b, *, population_prior=None):
+    """Return the intrinsic factor, sky factor, and product without a geometry gate."""
+    return _core().overlap_scores(prepare_event(event_a, population_prior),
+                                  prepare_event(event_b, population_prior))
 
 
-def prepare_events(events):
+def prepare_events(events, population_prior=None):
     """Prepare an iterable of events, preserving its order as zero-based indices.
 
     Ordinary EventBoxes are copied; prepared events are reused without box copies.
@@ -55,7 +55,7 @@ def prepare_events(events):
     core = _core()
     if isinstance(events, core.PreparedEvents):
         return events
-    return core.PreparedEvents([prepare_event(event) for event in events])
+    return core.PreparedEvents([prepare_event(event, population_prior) for event in events])
 
 
 def overlap_1v1(event_a, event_b) -> float:
@@ -96,14 +96,14 @@ def overlap_1vN(event, other_events) -> np.ndarray:
 
 def build_index(
     events,
-    subdivisions: tuple[int, int] = (0, 3),
+    subdivisions: tuple[int, int] = (0, 0),
     block_order: tuple[int, int] = (0, 1),
 ):
     """Build a tree over enclosing block partitions for geometry-only filtering.
 
     ``subdivisions`` sets levels per block: each level bisects every group.
-    Zero uses one overall bound; default (0, 3) leaves the first block whole
-    and creates up to eight groups for the second. Each split minimises summed
+    The default uses one overall bound per block. With (0, 3), the first block
+    stays whole and the second has up to eight groups. Each split minimises summed
     enclosing hypervolume over center-ordered cuts (see README). The index
     contains Cartesian combinations when both blocks are subdivided. Duplicate
     candidates are consolidated before exact sub-box checks. An existing index
@@ -143,13 +143,14 @@ def find_NvN(events_or_index) -> np.ndarray:
     return _core().find_NvN(build_index(events_or_index))
 
 
-def find_NvN_batches(events_or_index, batch_events: int = 64):
+def find_NvN_batches(events_or_index, batch_events: int = 64, *, return_counts=False):
     """Yield unique pair arrays for successive ranges of first-event indices.
 
     Each batch contains pairs (i,j), i<j, for at most batch_events first indices.
     Consume each batch before requesting the next to bound pair output memory.
     Concatenating the batches gives exactly find_NvN, in the same order. Batch
     storage depends on the number of matches, at worst batch_events*N pairs.
+    Set return_counts=True to yield (pairs, candidate_count) for each batch.
     The NumPy output uses 16 bytes per pair; conversion temporarily holds a C++
     copy too. Integration adds an 8-byte value per pair. Do not collect batches
     into a list when the complete matching output is too large for memory.
@@ -159,7 +160,8 @@ def find_NvN_batches(events_or_index, batch_events: int = 64):
     index = build_index(events_or_index)
     core = _core()
     for start in range(0, len(index), batch_events):
-        yield core.find_NvN_range(index, start, min(start+batch_events, len(index)))
+        pairs, count = core.find_NvN_range(index, start, min(start+batch_events, len(index)))
+        yield (pairs, count) if return_counts else pairs
 
 
 def partition_bounds(event, block: int = 1, subdivisions: int = 3) -> np.ndarray:

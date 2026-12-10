@@ -1,10 +1,11 @@
 """Posterior sample readers and smoothed intrinsic prior densities."""
+import hashlib
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 
 PARAMS = ('log10_chirp_mass', 'log10_mass_ratio', 'chi_eff', 'ra', 'sin_dec')
-VERTICES = (np.arange(8)[:, None] >> np.arange(3)) & 1
 
 
 def read_samples(path, params):
@@ -56,22 +57,14 @@ def _stored_columns(params, names):
 
 def _feather_columns(path, params):
     """Read selected columns without copying unrelated Feather V2 data."""
-    from pyarrow import ArrowInvalid, ipc, memory_map
+    from pyarrow import ipc, memory_map
 
     with memory_map(str(path)) as source:
-        try:
-            schema = ipc.open_file(source).schema
-        except ArrowInvalid:
-            # Feather V1 lacks an Arrow IPC schema.
-            from pyarrow.feather import read_table
-
-            table = read_table(path, use_threads=False)
-            keys = _stored_columns(params, table.column_names)
-        else:
-            keys = _stored_columns(params, schema.names)
-            fields = sorted(schema.get_field_index(key) for key in keys)
-            options = ipc.IpcReadOptions(use_threads=False, included_fields=fields)
-            table = ipc.open_file(source, options=options).read_all()
+        schema = ipc.open_file(source).schema
+        keys = _stored_columns(params, schema.names)
+        fields = sorted(schema.get_field_index(key) for key in keys)
+        options = ipc.IpcReadOptions(use_threads=False, included_fields=fields)
+        table = ipc.open_file(source, options=options).read_all()
         return {key: table[key].to_numpy() for key in keys}
 
 
@@ -91,36 +84,86 @@ def dependencies(name, names):
     return derived[name]
 
 
-def make_priors(lensed, unlensed, params, bins=32, sigma=1.0):
-    """Return a callable that evaluates HL and HU at box centers and vertices."""
-    from scipy.interpolate import RegularGridInterpolator
+class PopulationPrior:
+    """Load the lensed grid and, when needed, index the unlensed samples."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        digest = hashlib.sha256()
+        with self.path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024**2), b''):
+                digest.update(chunk)
+            self.identity = digest.hexdigest()
+            stream.seek(0)
+            with np.load(stream, allow_pickle=False) as source:
+                fields = {'lower', 'upper', 'lensed_density', 'lensed_floor',
+                          'unlensed_samples', 'unlensed_count'}
+                if not fields <= set(source.files):
+                    raise ValueError(f'{path} is missing population data. Run fit-priors again')
+                self.lower = source['lower']
+                self.upper = source['upper']
+                self.density = source['lensed_density']
+                self.floor = float(source['lensed_floor'])
+                self.unlensed_count = int(source['unlensed_count'])
+        if (self.lower.shape != (3,) or self.upper.shape != (3,)
+                or self.density.ndim != 3 or len(set(self.density.shape)) != 1
+                or self.density.shape[0] < 2 or not np.isfinite(self.lower).all()
+                or not np.isfinite(self.upper).all() or np.any(self.upper <= self.lower)
+                or not np.all(np.isfinite(self.density) & (self.density > 0))
+                or not np.isfinite(self.floor) or self.floor <= 0 or self.unlensed_count < 1):
+            raise ValueError(f'Invalid population prior in {path}')
+
+    @cached_property
+    def lensed_grid(self):
+        """Create the native grid once when a scorer first needs it."""
+        from .overlap import _core
+
+        return _core().PriorGrid(self.lower, self.upper, self.density, self.floor)
+
+    @cached_property
+    def unlensed_index(self):
+        """Build the box-counting index once per box generation job."""
+        from .overlap import _core
+
+        with np.load(self.path, allow_pickle=False) as source:
+            samples = source['unlensed_samples']
+        if samples.shape != (self.unlensed_count, 3):
+            raise ValueError(f'Invalid unlensed samples in {self.path}')
+        return _core().SampleIndex(samples)
+
+
+def fit_population_prior(args):
+    """Save the smoothed lensed histogram and the full unlensed sample set."""
     from scipy.ndimage import gaussian_filter
 
-    samples = [read_samples(path, params) for path in (lensed, unlensed)]
-    if any(sample.ndim != 2 or sample.shape[1] != 3 or not len(sample)
-           or not np.isfinite(sample).all() for sample in samples):
+    bins, sigma = args.prior_bins, args.prior_sigma
+    if bins < 2 or not np.isfinite(sigma) or sigma <= 0:
+        raise ValueError('Use at least two prior bins and a finite positive smoothing width')
+    paths = (args.prior_lensed, args.prior_unlensed)
+    output = args.output.resolve()
+    if output.suffix != '.npz' or output in {path.resolve() for path in paths}:
+        raise ValueError('Choose a new .npz file for the population prior')
+    if output.exists():
+        raise FileExistsError(f'Population prior already exists: {output}')
+
+    # Set a common finite support from both populations before adding the uniform floor.
+    lensed, unlensed = (read_samples(path, PARAMS[:3]) for path in paths)
+    if any(s.ndim != 2 or s.shape[1] != 3 or not len(s) or not np.isfinite(s).all()
+           for s in (lensed, unlensed)):
         raise ValueError('Intrinsic priors require nonempty, finite three-column samples')
-    lower = np.minimum(*(sample.min(axis=0) for sample in samples))
-    upper = np.maximum(*(sample.max(axis=0) for sample in samples))
-    if np.any(upper <= lower):
-        raise ValueError('Intrinsic prior samples must span every coordinate')
+    lower = np.minimum(lensed.min(axis=0), unlensed.min(axis=0))
+    upper = np.maximum(lensed.max(axis=0), unlensed.max(axis=0))
+    volume = np.prod((upper - lower) / bins)
+    if np.any(upper <= lower) or not np.isfinite(volume) or volume <= 0:
+        raise ValueError('Intrinsic prior samples must span a positive finite volume')
+
+    # Smooth the lensed counts and normalize the density with one pseudocount per bin.
     edges = np.linspace(lower, upper, bins + 1).T
-    centers = (edges[:, :-1] + edges[:, 1:]) / 2
-    bin_volume = np.prod((upper - lower) / bins)
-    interpolators = []
-    # Smooth counts before adding one sample per bin, then normalize the density.
-    for sample in samples:
-        counts = gaussian_filter(np.histogramdd(sample, bins=edges)[0], sigma=sigma) + 1
-        floor = 1 / (counts.sum() * bin_volume)
-        interpolators.append((RegularGridInterpolator(tuple(centers), counts*floor), floor))
+    counts = gaussian_filter(np.histogramdd(lensed, bins=edges)[0], sigma=sigma) + 1
+    floor = 1 / (counts.sum() * volume)
 
-    def evaluate(block):
-        mid = (block.lower + block.upper)[:, None, :] / 2
-        vertices = np.where(VERTICES, block.upper[:, None, :], block.lower[:, None, :])
-        points = np.concatenate((mid, vertices), axis=1)
-        clipped = np.clip(points, centers[:, 0], centers[:, -1])
-        outside = np.any((points < lower) | (points > upper), axis=-1)
-        return np.stack([np.where(outside, floor, interp(clipped))
-                         for interp, floor in interpolators], axis=1)
+    from .catalog import atomic_output
 
-    return evaluate
+    with atomic_output(output, 'wb') as stream:
+        np.savez(stream, lower=lower, upper=upper, lensed_density=counts * floor,
+                 lensed_floor=floor, unlensed_samples=unlensed, unlensed_count=len(unlensed))

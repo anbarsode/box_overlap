@@ -1,141 +1,158 @@
-# Probability overlap calculator
+# Box overlap for pairs of GW events
 
-Approximate two independent blocks of a GW posterior with disjoint boxes,
-find intersecting event pairs, and integrate their box densities in C++.
+A posterior is represented by two independent blocks of disjoint boxes. The pair
+search returns rows whose boxes have a positive-volume intersection in both
+blocks. A scoring job also calculates the intrinsic and sky overlap factors on
+those rows. With population priors and a delay model, their product gives the
+box approximation to the lensing Bayes factor. See the
+[algorithm and file guide](bo/README.md) for the equations and code layout.
 
-Run commands from the project root. For sampled PE results, prepare a CSV with
-`event_name,posterior_path`. Relative input paths are resolved from the CSV directory.
-The default split treats the first three and final two parameters as independent densities.
+## Build
 
-## Environment and build
+Run these commands from the repository root. The build uses a C++17 compiler
+and pybind11 from the active Python environment. The run commands use NumPy,
+SciPy and tqdm. Feather inputs also use PyArrow, and Bilby inputs use Bilby.
 
-```bash
-micromamba activate gw
-export OPENBLAS_NUM_THREADS=1
-export OMP_NUM_THREADS=1
-export MKL_NUM_THREADS=1
-python -m bo.build_overlap
-```
+~~~bash
+micromamba run -n gw python -m bo.build_overlap
+micromamba run -n gw python -m bo.run --help
+~~~
 
-If activation is unavailable, replace `python` with
-`/home/ankur/micromamba/envs/gw/bin/python`. The build uses installed pybind11 and
-an installed C++17 compiler. Rebuild after changing C++ source or the Python environment.
-The implementation defaults to one thread; these exports also cover programs importing
-NumPy before `bo`. The `gw` environment supplies NumPy and tqdm for the CLI,
-PyArrow for Feather, Bilby for Bilby results and SciPy for prior estimation.
+The C++ code is serial. The package defaults numerical-library thread counts
+to one and respects environment settings supplied before launch. No CPU
+affinity or memory limit is needed. Run the build command again after changing
+the C++ source or Python environment.
 
-## Generate boxes from a CSV
+## Generate boxes from raw posteriors
 
-```bash
-python -m bo.run boxes \
-    --input test_data/O4_unlensed.csv \
-    --output unlensed_boxes.csv \
-    --outdir event_boxes \
-    --params log10_chirp_mass,log10_mass_ratio,chi_eff,ra,sin_dec \
-    --prior-lensed test_data/O4_MD_SDSS_SIE_lensed_pairs.feather \
-    --prior-unlensed test_data/O4_MD_SDSS_SIE_unlensed.feather
-```
+Make a CSV with columns `event_name,posterior_path`. A relative posterior path
+is relative to that CSV. CSV row numbers distinguish events with the same name.
+For Feather or Bilby, supply the named coordinates or the columns from which
+they are derived. A NumPy `.npy` file must already contain the listed coordinates
+in order, with `geocent_time` in the final column if `--arrival-time` is supplied.
 
-The ordered `--params` list defines the consecutive coordinates in the two blocks.
-Use the same coordinate order when preparing lists to compare. Two generated
-catalogues are checked for compatible layouts when both settings files are present.
-Feather and Bilby result files can contain stored transforms or their untransformed columns. Use
-`.npy` for arrays already in the requested column order. The job reads one posterior
-at a time and writes a CSV with `event_name,posterior_path,box_path` plus a settings
-JSON with the generation time. Use a fresh box directory and output CSV.
+~~~csv
+event_name,posterior_path
+event_a,posteriors/event_a.feather
+event_b,posteriors/event_b.feather
+~~~
 
-With both prior files, the intrinsic prior fields are stored inside each box file.
-The defaults are `--prior-bins 32` per coordinate and `--prior-sigma 1` bin. Omit
-both prior paths to reproduce the original unit-weight overlap. See the
-[equations and binary layout](bo/README.md#prior-weighted-integrals).
+For Bayes-factor boxes, prepare the population file once from the two
+population-sample files. It holds the lensed interpolation grid and all the
+unlensed samples. Each population needs the three intrinsic coordinates
+in their standard order if supplied as a NumPy array. The lensed delay samples
+and unlensed arrival samples can be columns of these same files or in separate
+files.
 
-## Calculate overlaps
+~~~bash
+micromamba run -n gw python -m bo.run fit-priors \
+    --prior-lensed /path/to/lensed_population.feather \
+    --prior-unlensed /path/to/unlensed_population.feather \
+    --output results/population_prior.npz
 
-```bash
-# Two box files
-python -m bo.run overlaps --event a.boxes --event-2 b.boxes --output-file pair.csv
+micromamba run -n gw python -m bo.run boxes \
+    --input /path/to/posterior/list.csv \
+    --output results/events_boxes.csv \
+    --outdir results/events \
+    --population-prior results/population_prior.npz \
+    --arrival-time
+~~~
 
-# One box file against a list
-python -m bo.run overlaps --event a.boxes --event-list other_boxes.csv --output-file pairs.csv
+The intrinsic coordinates are log-base-10 chirp mass, log-base-10 mass ratio,
+and effective spin. The sky coordinates are right ascension in radians and
+the sine of declination. Use one coordinate convention and the same population
+grid for each catalogue and weighted pair job.
 
-# Corresponding rows of two disjoint lists (use cross for the full product)
-python -m bo.run overlaps --event-list-1 first_boxes.csv --event-list-2 second_boxes.csv \
-    --pairing-mode dot --output-file pairs.csv
+The PE correction assumes uniform detector-frame component masses within
+their PE bounds, isotropic spin directions, and a uniform spin magnitude up to
+`--pe-spin-max` (default 1). Use `--no-pe-prior` to assume the intrinsic PE prior
+is constant within each posterior. Omit `--population-prior` to calculate raw
+posterior overlaps. A job that compares catalogues must use identical coordinate
+and population settings on both sides.
 
-# First-list row 0 against every event in the second list
-python -m bo.run overlaps --event-list-1 first_boxes.csv --event-list-2 second_boxes.csv \
-    --index 0 --output-file row_0.csv
+`--n-centers 4 4` is the default. Each posterior needs at least four rows to draw
+these centers and a nonzero range in every fitted coordinate. The default
+numbers of trials are five for a 3D block and ten for a 2D block. If none of
+those trials discards less than 0.1% of the block’s samples, the code draws one
+fresh set of trials and stops with an error if they also fail. Use
+`--params` with `--block-dimensions` for a different raw-overlap layout. A box
+catalogue needs new output paths. If generation encounters an invalid posterior
+after writing earlier boxes, it discards the staged files so the same command
+can be retried after correcting the input. For the O4 catalogues in `test_data`,
+use `--ntrial 5 15` for the two lensed lists and `--ntrial 5 30` for the unlensed list.
+These settings passed the 0.1% box-selection check with four centers per block.
 
-# Each unordered pair in a list
-python -m bo.run overlaps --event-list unlensed_boxes.csv --output-file pairs.csv
+## Find or score pairs
 
-# Pairs (0, j) with j > 0 in a list
-python -m bo.run overlaps --event-list unlensed_boxes.csv --index 0 \
-    --pairing-mode cross --output-file row_0.csv
-```
+Use `find-pairs` for the geometric check or `overlaps` for the same pairs with
+scores. Both jobs read the generated catalogue and boxes. Weighted scoring also
+reads the population grid used during box generation.
 
-Use zero-based indices. One-list cross mode requires an index or a block selection.
-By default, pair jobs release each second event after its pair and the first event
-after its row. Add `--cache-events` if the boxes fit in memory. With caching, cross
-and within-list jobs build a geometry index for the second list. The CSV records
-`event1,event2,intersects,IO,SO,BO`. Pairs rejected by the geometry check have zero
-scores. Add `--hits-only` to omit these rows. The settings JSON gives wall time and
-separate box loading, index construction, geometry and integration times.
-For a box file passed directly, the output uses the filename stem as its event name.
-An output CSV is published after the job completes. If a calculation fails,
-any previous CSV at that destination is kept.
-Add `--unit-intrinsic-priors` to use the original unit-weight intrinsic integral
-for IO while keeping the sky normalization used by the prior-weighted calculation.
-This works with the same saved boxes.
+~~~bash
+micromamba run -n gw python -m bo.run find-pairs \
+    --event-list results/events_boxes.csv \
+    --output-file results/intersecting_pairs.csv
 
-To save likelihood values, add `--pe-prior` when generating boxes. The PE
-model assumes uniform component masses and independent isotropic spins
-whose magnitudes are uniform from zero to `--pe-spin-max` (default 1).
-Pass `--likelihood-io` to the overlap command to use the saved likelihood values.
-The same files also give the posterior-based IO with the default overlap command.
+micromamba run -n gw python -m bo.run overlaps \
+    --event-list results/events_boxes.csv \
+    --output-file results/overlaps.csv \
+    --population-prior results/population_prior.npz \
+    --lensed-delay-prior /path/to/lensed_delays.feather \
+    --unlensed-arrival-prior /path/to/unlensed_arrivals.feather
+~~~
 
-To include RLU, generate boxes with `--arrival-time` to store the median
-`geocent_time` from each posterior. Add these options to any CSV pair job
-or direct two-box pair job:
+The inputs select the pair set as follows.
 
-```bash
---lensed-delay-prior test_data/O4_MD_SDSS_SIE_lensed_pairs.feather \
---unlensed-arrival-prior test_data/O4_MD_SDSS_SIE_unlensed.feather
-```
+| Input | Pairs |
+| --- | --- |
+| `--event-list LIST` | Each unordered pair of distinct rows once, \(i<j\) |
+| `--event-list LIST --pairing-mode cross` | Every ordered row pair, including the diagonal |
+| `--event-list-1 A --event-list-2 B` | Every row of A against every row of B |
+| `--event-list-1 A --event-list-2 B --pairing-mode dot` | Corresponding rows of equally long lists |
+| `--event BOX --event-list LIST` | The event against every row of the list |
+| `--event BOX --event-2 BOX` | One pair of box files |
 
-With the lensed prior supplied, replace the unlensed arrival file with
-`--poisson_unlensed TOBS_YEARS` to select the triangular delay density.
-In either mode the pair CSV adds `delay_s,RLU,BOxRLU`. Omit `--hits-only`
-when RLU is needed for pairs that fail the geometry check.
+Use `--index I` to score or find pairs for one zero-based first row in a cross
+or within-list job. A pair table contains `event1,event2,row1,row2` with row
+numbers relative to the input lists. Scored rows add `IO,SO,BO`, where
+`BO = IO * SO`. Supplying a delay model adds `delay_s,RLU,BLU`, where
+`BLU = BO * RLU`. Select CSV or Feather with the output filename suffix. Both formats have one
+row per geometric hit and keep the column names when there are no hits. Use the requested pair set and the row numbers to
+identify geometric rejections. Output order follows the processing blocks.
 
-For a large list, plan the upper triangle in blocks and run one job per `block_index`.
-Diagonal blocks use the unique pairs within their row range.
+For the empirical delay model, use the `geocent_time` column of the unlensed
+arrival sample file. For a homogeneous Poisson model, replace
+`--unlensed-arrival-prior` with `--poisson-unlensed TOBS_YEARS`. The two options
+are exclusive. The lensed delay file contains `log10_deltaT`, where the delay
+is in seconds. A NumPy file for either delay input has one column. Both models
+require boxes generated with `--arrival-time` and population priors.
 
-```bash
-python -m bo.run create-pair-blocks --event-list unlensed_boxes.csv \
-    --block-size 60 --output-file pair_blocks.csv
-python -m bo.run overlaps --event-list unlensed_boxes.csv --block-size 60 \
-    --block-index 0 --pairing-mode cross --cache-events --output-file block_0.csv
-```
+## Split larger jobs
 
-`pair_blocks.inputs` contains one comma-separated HTCondor transfer list per job,
-in block order. Each includes the catalogue and up to twice the block size in box files.
-`pair_blocks.files` lists the distinct local files. With HTCondor's default flattened
-transfer layout, pass the transferred catalogue basename as `--event-list` and
-`--box-root .` to resolve box paths by basename. The planner checks that names are
-unique before writing the lists.
+Pair jobs use blocks of 100 rows per side by default. Set `--block-size` to
+change the number of loaded rows. The default index uses one enclosing bound
+per event. The experimental `--subdivisions` setting changes the candidate
+counts and timing. The exact geometric check defines the output pairs. The settings
+JSON beside each pair table records the requested pairs, index candidates, and hits.
 
-## Algorithms and validation
+To run one upper-triangle block at a time, use the same block size for planning
+and scoring.
 
-- [Overlap equations, Python API and binary formats](bo/README.md)
-- [O4 ROC curves, timings and reproduction commands](comparison/O4.md)
-- [Independent validation and synthetic experiments](validation/report.md)
-- [Validation notebook](validation/playground.ipynb)
+~~~bash
+micromamba run -n gw python -m bo.run create-pair-blocks \
+    --event-list results/events_boxes.csv --block-size 100 \
+    --output-file results/pair_blocks.csv
 
-Run the CSV workflow checks in the `gw` environment after building the extension.
+micromamba run -n gw python -m bo.run overlaps \
+    --event-list results/events_boxes.csv --block-size 100 --block-index 0 \
+    --output-file results/overlaps_block_0.csv \
+    --population-prior results/population_prior.npz
+~~~
 
-```bash
-python validation/test_run.py
-python -m validation.test_catalog
-python -m validation.test_likelihood_delay
-```
+The planner writes `pair_blocks.inputs`, with one comma-separated transfer
+list per block, and `pair_blocks.files`, with the unique input paths. For a
+worker that receives files by basename, pass the staged CSV as the event list
+and use `--box-root /path/to/staged/boxes`. Unique box basenames are required
+when different source files are staged together. Without flattened transfers,
+each box path is resolved relative to its catalogue. For weighted scoring, also
+stage the shared population grid and pass its staged path with `--population-prior`.

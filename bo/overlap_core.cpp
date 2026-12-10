@@ -10,6 +10,7 @@
 #include <iterator>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace py = pybind11;
@@ -20,7 +21,7 @@ struct Block {
     bool unit_weights = true;
     std::vector<double> rows, inverse_volume, lower, upper;
 
-    Block(Array input, size_t coordinate, std::vector<size_t>* permutation = nullptr)
+    Block(Array input, size_t coordinate)
         : axis(coordinate) {
         if (input.ndim() != 2 || input.shape(1) < 4 || (input.shape(1) - 2) % 2)
             throw std::invalid_argument("Box rows must have shape (n, 2*d+2)");
@@ -29,100 +30,213 @@ struct Block {
         d = (stride - 2) / 2;
         if (axis >= d) throw std::invalid_argument("Ordering coordinate outside block");
         // Own one compact copy, so subsequent changes in Python cannot invalidate the sweep.
+        if (!std::all_of(input.data(), input.data() + input.size(),
+                         [](double x) { return std::isfinite(x); }))
+            throw std::invalid_argument("Box values must be finite");
         rows.resize(n * stride);
-        std::vector<size_t> order(n);
-        std::iota(order.begin(), order.end(), 0);
         const double* source = input.data();
-        // Python BoxSet normally already supplies this order. Also accept raw unsorted rows.
-        auto less = [&](size_t i, size_t j) {
-            return source[i * stride + axis] < source[j * stride + axis];
-        };
-        if (!std::is_sorted(order.begin(), order.end(), less)) {
-            std::stable_sort(order.begin(), order.end(), less);
-            if (permutation) *permutation = order;
+        std::vector<size_t> order;
+        for (size_t i = 1; i < n; ++i) {
+            if (source[i*stride + axis] < source[(i-1)*stride + axis]) {
+                order.resize(n);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](size_t j, size_t k) {
+                    return source[j*stride + axis] < source[k*stride + axis];
+                });
+                break;
+            }
         }
         lower.assign(d, 0);
         upper.assign(d, 0);
         inverse_volume.resize(n);
         for (size_t i = 0; i < n; ++i) {
             double* row = rows.data() + i * stride;
-            std::copy_n(source + order[i] * stride, stride, row);
+            std::copy_n(source + (order.empty() ? i : order[i]) * stride, stride, row);
             unit_weights = unit_weights && row[stride - 1] == 1;
+            if (row[stride - 2] <= 0 || row[stride - 1] < 0)
+                throw std::invalid_argument("Box densities must be positive and weights nonnegative");
             double volume = 1;
             for (size_t k = 0; k < d; ++k) {
-                volume *= row[d + k] - row[k];
+                const double width = row[d + k] - row[k];
+                if (!(width > 0)) throw std::invalid_argument("Box widths must be positive");
+                volume *= width;
                 if (i == 0 || row[k] < lower[k]) lower[k] = row[k];
                 if (i == 0 || row[d + k] > upper[k]) upper[k] = row[d + k];
             }
             inverse_volume[i] = 1 / volume;
+            if (!(volume > 0) || !std::isfinite(volume) || !std::isfinite(inverse_volume[i]))
+                throw std::invalid_argument("Box volumes must be positive and finite");
         }
+    }
+};
+
+// One regular population grid is shared by the prepared events in a pair job.
+struct PriorGrid {
+    size_t bins;
+    std::array<double, 3> lower, upper, inverse_step;
+    std::vector<double> density;
+    double floor;
+
+    PriorGrid(std::array<double, 3> lo, std::array<double, 3> hi, Array values, double minimum)
+        : lower(lo), upper(hi), floor(minimum) {
+        if (values.ndim() != 3 || values.shape(0) < 2 || values.shape(0) != values.shape(1)
+            || values.shape(0) != values.shape(2))
+            throw std::invalid_argument("Population prior requires a cubic density grid");
+        bins = values.shape(0);
+        if (!std::isfinite(floor) || floor <= 0)
+            throw std::invalid_argument("Population prior floor must be positive and finite");
+        for (size_t k = 0; k < 3; ++k) {
+            double span = upper[k] - lower[k];
+            if (!(span > 0) || !std::isfinite(span))
+                throw std::invalid_argument("Population prior ranges must be positive and finite");
+            inverse_step[k] = bins / span;
+        }
+        density.assign(values.data(), values.data() + values.size());
+        if (!std::all_of(density.begin(), density.end(),
+                         [](double x) { return std::isfinite(x) && x > 0; }))
+            throw std::invalid_argument("Population density must be positive and finite");
+    }
+
+    double evaluate(const std::array<double, 3>& point) const {
+        // Match linear interpolation between bin centers with constant edge extensions.
+        std::array<size_t, 3> index;
+        std::array<double, 3> fraction;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            if (point[axis] < lower[axis] || point[axis] > upper[axis]) return floor;
+            double pos = std::clamp((point[axis] - lower[axis])*inverse_step[axis] - .5,
+                                    0., double(bins - 1));
+            index[axis] = std::min(size_t(pos), bins - 2);
+            fraction[axis] = pos - index[axis];
+        }
+        size_t i = (index[0]*bins + index[1])*bins + index[2];
+        size_t plane = bins*bins;
+        double f = fraction[2], g = fraction[1], h = fraction[0];
+        double a = (1-f)*density[i] + f*density[i+1];
+        double b = (1-f)*density[i+bins] + f*density[i+bins+1];
+        double c = (1-f)*density[i+plane] + f*density[i+plane+1];
+        double d = (1-f)*density[i+plane+bins] + f*density[i+plane+bins+1];
+        return (1-h)*((1-g)*a + g*b) + h*((1-g)*c + g*d);
+    }
+};
+
+// Count the unlensed samples in an axis-aligned box. A covered node
+// contributes its complete sample count without visiting its points.
+struct SampleIndex {
+    using Point = std::array<double, 3>;
+    struct Node {
+        Point lower, upper;
+        size_t begin, end;
+        size_t left = 0, right = 0;
+    };
+    std::vector<Point> samples;
+    std::vector<Node> nodes;
+
+    explicit SampleIndex(Array input) {
+        if (input.ndim() != 2 || input.shape(1) != 3 || input.shape(0) == 0)
+            throw std::invalid_argument("Unlensed samples must have shape (N, 3) with N > 0");
+        const double* values = input.data();
+        if (!std::all_of(values, values + input.size(),
+                         [](double x) { return std::isfinite(x); }))
+            throw std::invalid_argument("Unlensed samples must be finite");
+        samples.resize(input.shape(0));
+        for (size_t i = 0; i < samples.size(); ++i)
+            std::copy_n(values + 3*i, 3, samples[i].begin());
+        build(0, samples.size());
+    }
+
+    size_t build(size_t begin, size_t end) {
+        Node node{samples[begin], samples[begin], begin, end};
+        for (size_t i = begin + 1; i < end; ++i) {
+            for (size_t k = 0; k < 3; ++k) {
+                node.lower[k] = std::min(node.lower[k], samples[i][k]);
+                node.upper[k] = std::max(node.upper[k], samples[i][k]);
+            }
+        }
+        size_t id = nodes.size();
+        nodes.push_back(node);
+        if (end - begin <= 32) return id;
+
+        // Bisect the widest axis at its sample median.
+        size_t axis = 0;
+        for (size_t k = 1; k < 3; ++k)
+            if (node.upper[k] - node.lower[k] > node.upper[axis] - node.lower[axis]) axis = k;
+        size_t middle = begin + (end - begin)/2;
+        std::nth_element(samples.begin()+begin, samples.begin()+middle, samples.begin()+end,
+                         [axis](const Point& a, const Point& b) { return a[axis] < b[axis]; });
+        size_t left = build(begin, middle), right = build(middle, end);
+        nodes[id].left = left;
+        nodes[id].right = right;
+        return id;
+    }
+
+    int64_t count_node(size_t id, const double* lower, const double* upper) const {
+        const auto& node = nodes[id];
+        bool enclosed = true;
+        for (size_t k = 0; k < 3; ++k) {
+            if (node.upper[k] < lower[k] || node.lower[k] > upper[k]) return 0;
+            enclosed &= lower[k] <= node.lower[k] && node.upper[k] <= upper[k];
+        }
+        if (enclosed) return node.end - node.begin;
+        if (node.left)
+            return count_node(node.left, lower, upper) + count_node(node.right, lower, upper);
+
+        int64_t count = 0;
+        for (size_t i = node.begin; i < node.end; ++i) {
+            const auto& p = samples[i];
+            count += lower[0] <= p[0] && p[0] <= upper[0] &&
+                     lower[1] <= p[1] && p[1] <= upper[1] &&
+                     lower[2] <= p[2] && p[2] <= upper[2];
+        }
+        return count;
+    }
+
+    py::array_t<int64_t> count(Array boxes) const {
+        if (boxes.ndim() != 2 || boxes.shape(1) != 8)
+            throw std::invalid_argument("Unlensed counts require packed three-dimensional boxes");
+        const double* row = boxes.data();
+        py::array_t<int64_t> result(boxes.shape(0));
+        auto* out = result.mutable_data();
+        const auto n = boxes.shape(0);
+        py::gil_scoped_release release;
+        for (py::ssize_t i = 0; i < n; ++i, row += 8)
+            out[i] = count_node(0, row, row + 3);
+        return result;
     }
 };
 
 struct Event {
     std::array<Block, 2> blocks;
-    std::vector<double> priors;
-    double unlensed_mass = 0;
+    double unlensed_mass;
+    bool has_prior;
+    std::string coordinates;
+    std::shared_ptr<PriorGrid> prior;
 
-    Event(Array first, Array second, size_t axis0, size_t axis1, py::object prior,
-          std::vector<size_t> intrinsic_order = {})
-        : blocks{Block(first, axis0, prior.is_none() ? nullptr : &intrinsic_order),
-                 Block(second, axis1)} {
-        if (prior.is_none()) return;
-        auto values = prior.cast<Array>();
-        const auto& block = blocks[0];
-        if (block.d != 3 || values.ndim() != 3 || size_t(values.shape(0)) != block.n ||
-            values.shape(1) != 2 || values.shape(2) != 9)
-            throw std::invalid_argument("Intrinsic prior array must have shape (n_boxes, 2, 9)");
-        if (std::all_of(values.data(), values.data() + values.size(),
-                        [](double value) { return value == 1; })) return;
-        priors.assign(values.data(), values.data() + values.size());
-        if (!intrinsic_order.empty()) {
-            for (size_t i = 0; i < block.n; ++i)
-                std::copy_n(values.data() + 18*intrinsic_order[i], 18, priors.data() + 18*i);
-        }
-        for (size_t i = 0; i < block.n; ++i) {
-            if (!std::isfinite(block.inverse_volume[i])) continue;
-            const double* row = block.rows.data() + i * block.stride;
-            const double* hu = priors.data() + i * 18 + 9;
-            // Integrate the center-to-face linear interpolant over the whole box.
-            double mean = hu[0] / 4 + 3 * std::accumulate(hu + 1, hu + 9, 0.0) / 32;
-            unlensed_mass += mean * row[block.stride - 2] / block.inverse_volume[i];
-        }
+    Event(Array first, Array second, size_t axis0, size_t axis1, double mass,
+          std::string layout, std::shared_ptr<PriorGrid> grid)
+        : blocks{Block(first, axis0), Block(second, axis1)}, unlensed_mass(mass),
+          has_prior(mass > 0), coordinates(std::move(layout)), prior(std::move(grid)) {
+        if (!std::isfinite(mass) || mass < 0 ||
+            (has_prior && (blocks[0].d != 3 || blocks[1].d != 2)) || (prior && !has_prior))
+            throw std::invalid_argument("Invalid unlensed integral or block dimensions");
     }
 };
+static void check_layout(const Event& a, const Event& b) {
+    if (a.coordinates != b.coordinates || a.has_prior != b.has_prior)
+        throw std::invalid_argument("Pair events must use the same coordinates and scoring model");
+    for (size_t k = 0; k < 2; ++k)
+        if (a.blocks[k].d != b.blocks[k].d || a.blocks[k].axis != b.blocks[k].axis)
+            throw std::invalid_argument("Pair events must use matching block dimensions and sort axes");
+}
+
 using EventPtr = std::shared_ptr<Event>;
 struct Events {
     std::vector<EventPtr> values;
     explicit Events(std::vector<EventPtr> events) : values(std::move(events)) {}
 };
 
-// Interpolate from the center to a point on the boundary. On each face the
-// boundary value is bilinear in the two coordinates spanning that face.
-static double interpolate_prior(const double* field, const double* row,
-                                const std::array<double, 3>& point) {
-    std::array<double, 3> offset;
-    double radius = 0;
-    for (size_t k = 0; k < 3; ++k) {
-        offset[k] = 2 * (point[k] - row[k]) / (row[k+3] - row[k]) - 1;
-        radius = std::max(radius, std::abs(offset[k]));
-    }
-    if (radius == 0) return field[0];
-    std::array<double, 3> t;
-    for (size_t k = 0; k < 3; ++k) t[k] = (1 + offset[k] / radius) / 2;
-
-    // Reuse the xy weights on both z faces. Keep the original summation order.
-    std::array<double, 4> plane = {(1 - t[0]) * (1 - t[1]), t[0] * (1 - t[1]),
-                                   (1 - t[0]) * t[1], t[0] * t[1]};
-    double face = 0;
-    for (size_t v = 0; v < 4; ++v) face += (plane[v] * (1 - t[2])) * field[v+1];
-    for (size_t v = 0; v < 4; ++v) face += (plane[v] * t[2]) * field[v+5];
-    return (1 - radius) * field[0] + radius * face;
-}
-
 template <size_t Dimension, bool FirstAxis>
 static double sweep_overlap(const Block& a, const Block& b,
-                            const double* prior_a, const double* prior_b, bool unit_weight) {
+                            const PriorGrid* prior, bool unit_weight) {
     const size_t d = Dimension ? Dimension : a.d;
     const size_t axis = FirstAxis ? 0 : a.axis;
     const size_t stride = 2*d + 2;
@@ -150,14 +264,13 @@ static double sweep_overlap(const Block& a, const Block& b,
             // fA=Vintersection/VA, fB=Vintersection/VB. Cancel Vintersection
             // in (fA*wA + fB*wB)/(fA+fB); inverse volumes are cached once.
             double effective_weight = 1;
-            if (Dimension != 2 && prior_a) {
+            if (Dimension != 2 && prior) {
                 std::array<double, 3> mid;
-                for (size_t k = 0; k < 3; ++k)
-                    mid[k] = (std::max(x[k], y[k]) + std::min(x[3+k], y[3+k])) / 2;
-                const double hl_a = interpolate_prior(prior_a + 18*i, x, mid);
-                const double hl_b = interpolate_prior(prior_b + 18*j, y, mid);
-                effective_weight = (hl_a * a.inverse_volume[i] + hl_b * b.inverse_volume[j])
-                                 / (a.inverse_volume[i] + b.inverse_volume[j]);
+                for (size_t k = 0; k < 3; ++k) {
+                    const double lo = std::max(x[k], y[k]);
+                    mid[k] = lo + (std::min(x[3+k], y[3+k]) - lo)/2;
+                }
+                effective_weight = prior->evaluate(mid);
             } else if (!unit_weight) {
                 effective_weight = (x[stride - 1] * a.inverse_volume[i]
                                   + y[stride - 1] * b.inverse_volume[j])
@@ -170,8 +283,7 @@ static double sweep_overlap(const Block& a, const Block& b,
 }
 
 static double block_overlap(const Block& a, const Block& b,
-                            const double* prior_a = nullptr, const double* prior_b = nullptr,
-                            bool unit_weight = false) {
+                            const PriorGrid* prior = nullptr) {
     if (a.d != b.d || a.axis != b.axis)
         throw std::invalid_argument("Events must use matching dimensions and ordering coordinates");
     if (!a.n || !b.n) return 0;
@@ -180,38 +292,32 @@ static double block_overlap(const Block& a, const Block& b,
 
     // The standard intrinsic and sky layouts use their first axis. Specialize
     // the same sweep so the compiler can unroll coordinate checks and row access.
-    unit_weight = unit_weight || (a.unit_weights && b.unit_weights);
+    const bool unit_weight = a.unit_weights && b.unit_weights;
     if (a.axis == 0) {
-        if (a.d == 3) return sweep_overlap<3, true>(a, b, prior_a, prior_b, unit_weight);
-        if (a.d == 2) return sweep_overlap<2, true>(a, b, nullptr, nullptr, unit_weight);
+        if (a.d == 3) return sweep_overlap<3, true>(a, b, prior, unit_weight);
+        if (a.d == 2) return sweep_overlap<2, true>(a, b, nullptr, unit_weight);
     }
-    return sweep_overlap<0, false>(a, b, prior_a, prior_b, unit_weight);
+    return sweep_overlap<0, false>(a, b, prior, unit_weight);
 }
 
-static std::array<double, 3> overlap_scores(const Event& a, const Event& b,
-                                           bool unit_intrinsic = false) {
-    if (!unit_intrinsic && a.blocks[0].n && b.blocks[0].n &&
-        a.priors.empty() != b.priors.empty())
-        throw std::invalid_argument("Pair events must both use priors or both use unit weights");
-    const bool weighted = !a.priors.empty() || !b.priors.empty();
-    const bool integrate_prior = !unit_intrinsic && !a.priors.empty() && !b.priors.empty();
-    double io = block_overlap(a.blocks[0], b.blocks[0],
-                              integrate_prior ? a.priors.data() : nullptr,
-                              integrate_prior ? b.priors.data() : nullptr, unit_intrinsic);
+static std::array<double, 3> overlap_scores(const Event& a, const Event& b) {
+    check_layout(a, b);
+    if (a.has_prior && (!a.prior || a.prior != b.prior))
+        throw std::invalid_argument("Use one shared population grid for both events");
+    double io = block_overlap(a.blocks[0], b.blocks[0], a.prior.get());
     double so = block_overlap(a.blocks[1], b.blocks[1]);
-    if (integrate_prior && io != 0) io /= a.unlensed_mass * b.unlensed_mass;
-    if (weighted || unit_intrinsic) {
-        so /= 4 * std::acos(-1.0);
+    if (a.has_prior) {
+        if (io != 0) io = (io / a.unlensed_mass) / b.unlensed_mass;
+        so *= 4 * std::acos(-1.0);
     }
-    return {io, so, io * so};
+    const double score = io * so;
+    if (!std::isfinite(io) || !std::isfinite(so) || !std::isfinite(score))
+        throw std::overflow_error("Nonfinite box integral");
+    return {io, so, score};
 }
 
 static double event_overlap(const Event& a, const Event& b) {
-    if (!a.priors.empty() || !b.priors.empty()) return overlap_scores(a, b)[2];
-    // Check the first (normally 3D) block before the second (normally 2D).
-    double first = block_overlap(a.blocks[0], b.blocks[0]);
-    if (first == 0) return 0;
-    return first * block_overlap(a.blocks[1], b.blocks[1]);
+    return overlap_scores(a, b)[2];
 }
 
 
@@ -332,6 +438,7 @@ static std::vector<Entry> event_entries(const Event& event, size_t id,
     auto first = partition_block(event.blocks[0], counts[0]);
     auto second = partition_block(event.blocks[1], counts[1]);
     std::vector<Entry> entries;
+    entries.reserve(first.size() * second.size());
     for (const auto& b : second) for (const auto& a : first) {
         const Bounds& start = block_order[0] == 0 ? a : b;
         const Bounds& end = block_order[0] == 0 ? b : a;
@@ -354,7 +461,6 @@ struct EventIndex {
     std::array<size_t, 2> counts, block_order;
     std::vector<std::pair<size_t, size_t>> event_ranges;
     size_t d = 0;
-    mutable size_t last_candidate_count = 0;
 
     EventIndex(const Events& input, std::array<size_t, 2> partitions,
                std::array<size_t, 2> check_order)
@@ -364,10 +470,7 @@ struct EventIndex {
         if (events.empty()) return;
         d = events[0]->blocks[1].d + events[0]->blocks[0].d;
         for (size_t i = 0; i < events.size(); ++i) {
-            for (size_t k = 0; k < 2; ++k)
-                if (events[i]->blocks[k].d != events[0]->blocks[k].d ||
-                    events[i]->blocks[k].axis != events[0]->blocks[k].axis)
-                    throw std::invalid_argument("Inconsistent event block dimensions or ordering");
+            check_layout(*events[i], *events.front());
             size_t begin = entries.size();
             auto parts = event_entries(*events[i], i, counts, block_order);
             entries.insert(entries.end(), std::make_move_iterator(parts.begin()),
@@ -438,10 +541,7 @@ struct EventIndex {
                               bool exact = true, size_t* candidate_count = nullptr) const {
         std::vector<int64_t> hits;
         if (events.empty()) return hits;
-        for (size_t k = 0; k < 2; ++k)
-            if (event.blocks[k].d != events[0]->blocks[k].d ||
-                event.blocks[k].axis != events[0]->blocks[k].axis)
-                throw std::invalid_argument("Query dimensions or ordering do not match index");
+        check_layout(event, *events.front());
         if (nodes.empty()) return hits;
         // Within-set queries reuse cached partitions. External queries create
         // only their own small partition set once per call.
@@ -465,16 +565,16 @@ struct EventIndex {
     }
 };
 
-static py::array_t<int64_t> find_pairs_range(const EventIndex& index,
+static py::tuple find_pairs_range(const EventIndex& index,
                                             size_t begin, size_t end) {
         if (begin > end || end > index.events.size())
             throw std::out_of_range("Event range outside index");
         std::vector<std::array<int64_t, 2>> pairs;
-        index.last_candidate_count = 0;
+        size_t candidate_count = 0;
         {
             py::gil_scoped_release release;
             for (size_t i = begin; i < end; ++i)
-                for (int64_t j : index.query(*index.events[i], i, true, &index.last_candidate_count))
+                for (int64_t j : index.query(*index.events[i], i, true, &candidate_count))
                     pairs.push_back({int64_t(i), j});
         }
         py::array_t<int64_t> result({py::ssize_t(pairs.size()), py::ssize_t(2)});
@@ -482,34 +582,40 @@ static py::array_t<int64_t> find_pairs_range(const EventIndex& index,
         for (size_t i = 0; i < pairs.size(); ++i) {
             out[2*i] = pairs[i][0]; out[2*i+1] = pairs[i][1];
         }
-        return result;
+        return py::make_tuple(std::move(result), candidate_count);
 }
 
 PYBIND11_MODULE(_overlap, m) {
     m.doc() = "Single-threaded sorted box overlap calculations";
+    py::class_<SampleIndex>(m, "SampleIndex")
+        .def(py::init<Array>())
+        .def("count", &SampleIndex::count);
+    py::class_<PriorGrid, std::shared_ptr<PriorGrid>>(m, "PriorGrid")
+        .def(py::init<std::array<double, 3>, std::array<double, 3>, Array, double>());
     py::class_<Event, EventPtr>(m, "PreparedEvent")
-        .def(py::init<Array, Array, size_t, size_t, py::object>(),
+        .def(py::init<Array, Array, size_t, size_t, double, std::string,
+                      std::shared_ptr<PriorGrid>>(),
              py::arg("first"), py::arg("second"), py::arg("axis0"), py::arg("axis1"),
-             py::arg("prior") = py::none());
+             py::arg("unlensed_mass") = 0., py::arg("coordinates") = "",
+             py::arg("prior") = nullptr);
     m.def("intersects", [](const Event& a, const Event& b, std::array<size_t, 2> order) {
         if (order[0] > 1 || order[1] != 1 - order[0])
             throw std::invalid_argument("Block order must contain 0 and 1");
         py::gil_scoped_release release;
+        check_layout(a, b);
         return block_intersects(a.blocks[order[0]], b.blocks[order[0]]) &&
                block_intersects(a.blocks[order[1]], b.blocks[order[1]]);
     });
-    m.def("overlap_scores", &overlap_scores, py::arg("a"), py::arg("b"),
-          py::arg("unit_intrinsic") = false, py::call_guard<py::gil_scoped_release>());
+    m.def("overlap_scores", &overlap_scores, py::call_guard<py::gil_scoped_release>());
     py::class_<Events>(m, "PreparedEvents")
         .def(py::init<std::vector<EventPtr>>())
         .def("__len__", [](const Events& e) { return e.values.size(); });
 
     py::class_<EventIndex>(m, "EventIndex")
         .def(py::init<const Events&, std::array<size_t, 2>, std::array<size_t, 2>>(),
-             py::arg("events"), py::arg("subdivisions") = std::array<size_t, 2>{0, 3},
+             py::arg("events"), py::arg("subdivisions") = std::array<size_t, 2>{0, 0},
              py::arg("block_order") = std::array<size_t, 2>{0, 1},
              py::call_guard<py::gil_scoped_release>())
-        .def_readonly("last_candidate_count", &EventIndex::last_candidate_count)
         .def_property_readonly("entry_count", [](const EventIndex& x) {return x.entries.size();})
         .def("__len__", [](const EventIndex& x) { return x.events.size(); });
     m.def("find_1vN", [](const Event& event, const EventIndex& index) {
@@ -521,17 +627,18 @@ PYBIND11_MODULE(_overlap, m) {
     });
     m.def("find_indexed_row", [](const EventIndex& index, size_t i) {
         if (i >= index.events.size()) throw std::out_of_range("Event outside index");
+        size_t candidates = 0;
         std::vector<int64_t> hits;
         {
             py::gil_scoped_release release;
-            hits = index.query(*index.events[i], i);
+            hits = index.query(*index.events[i], i, true, &candidates);
         }
         py::array_t<int64_t> result(hits.size());
         std::copy(hits.begin(), hits.end(), result.mutable_data());
-        return result;
+        return py::make_tuple(std::move(result), candidates);
     });
     m.def("overlap_score_row", [](const Event& event, const Events& events,
-             py::array_t<int64_t, py::array::c_style | py::array::forcecast> hits, bool unit) {
+             py::array_t<int64_t, py::array::c_style | py::array::forcecast> hits) {
         if (hits.ndim() != 1) throw std::invalid_argument("Hits must be one-dimensional");
         auto positions = hits.unchecked<1>();
         py::array_t<double> result({hits.size(), py::ssize_t(3)});
@@ -541,7 +648,7 @@ PYBIND11_MODULE(_overlap, m) {
             int64_t j = positions(k);
             if (j < 0 || size_t(j) >= events.values.size())
                 throw std::out_of_range("Event outside indexed score row");
-            auto scores = overlap_scores(event, *events.values[j], unit);
+            auto scores = overlap_scores(event, *events.values[j]);
             std::copy(scores.begin(), scores.end(), out + 3*k);
         }
         return result;
@@ -567,9 +674,20 @@ PYBIND11_MODULE(_overlap, m) {
         return result;
     });
     m.def("find_NvN", [](const EventIndex& index) {
-        return find_pairs_range(index, 0, index.events.size());
+        return find_pairs_range(index, 0, index.events.size())[0].cast<py::array>();
     });
     m.def("find_NvN_range", &find_pairs_range);
+    m.def("find_cross_row", [](const Event& event, const EventIndex& index) {
+        size_t candidates = 0;
+        std::vector<int64_t> hits;
+        {
+            py::gil_scoped_release release;
+            hits = index.query(event, -1, true, &candidates);
+        }
+        py::array_t<int64_t> result(hits.size());
+        std::copy(hits.begin(), hits.end(), result.mutable_data());
+        return py::make_tuple(std::move(result), candidates);
+    });
     m.def("overlap_1v1", [](const Event& a, const Event& b) {
         py::gil_scoped_release release;
         return event_overlap(a, b);
@@ -581,9 +699,11 @@ PYBIND11_MODULE(_overlap, m) {
         py::array_t<bool> result(a.values.size());
         bool* output = result.mutable_data();
         py::gil_scoped_release release;
-        for (size_t i = 0; i < a.values.size(); ++i)
+        for (size_t i = 0; i < a.values.size(); ++i) {
+            check_layout(*a.values[i], *b.values[i]);
             output[i] = block_intersects(a.values[i]->blocks[0], b.values[i]->blocks[0]) &&
                         block_intersects(a.values[i]->blocks[1], b.values[i]->blocks[1]);
+        }
         return result;
     });
     m.def("overlap_paired", [](const Events& a, const Events& b) {

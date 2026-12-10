@@ -22,8 +22,11 @@ def build():
         str(folder / 'overlap_core.cpp'), '-o', str(temporary),
     ]
     # Deliberately omit fast-math: NaNs/infinities should remain visible.
-    subprocess.run(command, check=True)
-    temporary.replace(output)
+    try:
+        subprocess.run(command, check=True)
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
     print(f'Built {output}')
 
 

@@ -6,7 +6,7 @@ outer separators. Their Cartesian product defines a regular grid in index
 space. The implementation creates only occupied cells, which is equivalent to
 creating the full grid and immediately deleting empty cells.
 
-Cells containing one sample are also discarded. Every remaining cell is
+Cells containing one sample or having zero volume are discarded. Every remaining cell is
 shrunk to the bounding box of its assigned samples. If box :math:`B` contains
 ``n_B`` of the original ``N`` samples and has hypervolume ``V_B``, its density
 is
@@ -29,70 +29,71 @@ can overlap even though their 3D interiors are disjoint.
 
 from __future__ import annotations
 
-import os
+import json
 from dataclasses import dataclass
 from pathlib import Path
+from math import prod
 import struct
 from typing import Callable
-import warnings
-
-# Respect an explicit user setting while making single-threaded execution the
-# default when this module is imported before NumPy.
-for _thread_setting in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
-    os.environ.setdefault(_thread_setting, '1')
 
 import numpy as np
 import numpy.typing as npt
 
 
-_MAGIC = b'BXOV2\0\0\0'
-_PRIOR_MAGIC = b'BXOV3\0\0\0'
-_LIKELIHOOD_MAGIC = b'BXOV4\0\0\0'
-_HEADER = struct.Struct('<8sIIIId')
+_HEADER = struct.Struct('<8sI')
+_MAGIC = b'BOXES02\0'
 WeightFunction = Callable[[np.ndarray], npt.ArrayLike]
+DEFAULT_N_CENTERS = (4, 4)
 
 
-@dataclass(slots=True)
 class BoxSet:
-    """Disjoint boxes approximating one independent probability block.
+    """Contiguous rows of lower bounds, upper bounds, density and weight."""
 
-    All arrays use ``float64``. ``lower`` and ``upper`` have shape
-    ``(n_boxes, dimension)``; ``density`` and ``weight`` have shape
-    ``(n_boxes,)``. ``sort_dimension`` is a zero-based coordinate local to this
-    block, not the full sample array. All compared blocks must use the same order.
-    Weights are evaluated at final box centers; densities are not renormalized.
-    Zero-volume boxes intentionally expose invalid data through inf/NaN.
-    """
+    __slots__ = ('_rows', 'dimension', 'sort_dimension')
 
-    lower: np.ndarray
-    upper: np.ndarray
-    density: np.ndarray
-    weight: np.ndarray
-    sort_dimension: int = 0
-
-    def __post_init__(self):
-        """Keep all box arrays in lower-bound order for the overlap sweep."""
-        order = np.argsort(self.lower[:, self.sort_dimension], kind='stable')
-        for name in ('lower', 'upper', 'density', 'weight'):
-            setattr(self, name, np.ascontiguousarray(getattr(self, name)[order]))
+    def __init__(self, lower, upper=None, density=None, weight=None, sort_dimension=0):
+        self._rows = np.ascontiguousarray(
+            lower if upper is None else np.column_stack((lower, upper, density, weight)),
+            dtype=np.float64,
+        )
+        if self._rows.ndim != 2 or self._rows.shape[1] < 4 or self._rows.shape[1] % 2:
+            raise ValueError('Box rows need paired coordinates, density and weight')
+        self.dimension = (self._rows.shape[1] - 2)//2
+        self.sort_dimension = sort_dimension
+        if not 0 <= sort_dimension < self.dimension:
+            raise ValueError('Sort axis is outside the box coordinates')
+        if upper is not None:
+            order = np.argsort(self._rows[:, sort_dimension], kind='stable')
+            self._rows = self._rows[order]
 
     @property
-    def dimension(self) -> int:
-        return self.lower.shape[1]
+    def lower(self):
+        return self._rows[:, :self.dimension]
 
     @property
-    def n_boxes(self) -> int:
-        return self.lower.shape[0]
+    def upper(self):
+        return self._rows[:, self.dimension:2*self.dimension]
 
     @property
-    def retained_probability(self) -> float:
-        """Probability retained by this block after singleton cells are removed."""
-        volume = np.prod(self.upper - self.lower, axis=1)
-        return float(np.sum(self.density * volume))
+    def density(self):
+        return self._rows[:, -2]
 
-    def rows(self) -> np.ndarray:
-        """Return rows ``[lower coordinates, upper coordinates, density, weight]``."""
-        return np.column_stack((self.lower, self.upper, self.density, self.weight))
+    @property
+    def weight(self):
+        return self._rows[:, -1]
+
+    @property
+    def n_boxes(self):
+        return len(self._rows)
+
+    @property
+    def retained_probability(self):
+        """Integrate the density before any PE prior correction."""
+        return float(np.sum(self.density * np.prod(self.upper - self.lower, axis=1)))
+
+    def rows(self):
+        """Return contiguous box rows in sweep order."""
+        return self._rows
 
 
 @dataclass(slots=True)
@@ -101,14 +102,15 @@ class EventBoxes:
 
     Since the block densities are independent, the integrated joint
     density is the product of their two integrals.
-    Optional prior values have shape (intrinsic boxes, 2 hypotheses, 9 points).
+    The optional unlensed integral uses the shared population prior.
     """
 
     blocks: tuple[BoxSet, BoxSet]
     retained_probability: float
-    prior: np.ndarray | None = None
-    likelihood: np.ndarray | None = None
+    unlensed_mass: float | None = None
     arrival_time: float | None = None
+    params: tuple[str, ...] | None = None
+    model: str | None = None
 
     def __iter__(self):
         """Allow ``first, second = event`` when working with the blocks."""
@@ -127,6 +129,8 @@ def pick_centers(
     geometric centers of the final, shrunken boxes.
     """
     samples = np.asarray(samples)
+    if not 1 <= n_centers <= len(samples):
+        raise ValueError(f'Center count must lie in [1, {len(samples)}]')
     return samples[rng.choice(len(samples), size=n_centers, replace=False)]
 
 
@@ -158,12 +162,16 @@ def _occupied_cell_bounds(
         np.searchsorted(axis, column, side='right')
         for axis, column in zip(separators, samples.T)
     ]
+    # Sort coordinate tuples directly when a flat grid index would overflow.
     grid_shape = tuple(len(axis) + 1 for axis in separators)
-    flat_index = np.ravel_multi_index(cell_index, grid_shape)
-
-    order = np.argsort(flat_index, kind='stable')
-    sorted_index = flat_index[order]
-    starts = np.flatnonzero(np.r_[True, sorted_index[1:] != sorted_index[:-1]])
+    if prod(grid_shape) <= np.iinfo(np.intp).max:
+        flat_index = np.ravel_multi_index(cell_index, grid_shape)
+        order = np.argsort(flat_index, kind='stable')
+        indices = flat_index[order, None]
+    else:
+        order = np.lexsort(cell_index[::-1])
+        indices = np.stack(cell_index, axis=1)[order]
+    starts = np.flatnonzero(np.r_[True, np.any(indices[1:] != indices[:-1], axis=1)])
     counts = np.diff(np.r_[starts, len(samples)])
     sorted_samples = samples[order]
     lower = np.minimum.reduceat(sorted_samples, starts, axis=0)
@@ -177,35 +185,20 @@ def make_boxes(
     weight_function: WeightFunction | None = None,
     sort_dimension: int = 0,
 ) -> BoxSet:
-    """Build occupied boxes, using grid bounds for collapsed dimensions."""
+    """Keep occupied cells with two or more samples and positive volume."""
     samples = np.asarray(samples, dtype=np.float64)
     centers = np.asarray(centers, dtype=np.float64)
-    if samples.ndim != 2 or centers.ndim != 2 or centers.shape[1] != samples.shape[1]:
-        raise ValueError('Samples and centers must be two-dimensional with the same columns')
-    if not len(samples):
-        raise ValueError('Box generation requires at least one sample')
-    separators = _grid_separators(centers)
-    counts, sample_lower, sample_upper = _occupied_cell_bounds(samples, separators)
-    keep = counts > 1
-    counts = counts[keep]
-    lower = sample_lower[keep].copy()
-    upper = sample_upper[keep].copy()
-    occupied_cells = np.array(
-        np.unravel_index(occupied_flat[keep], grid_shape)
-    ).T
+    if (samples.ndim != 2 or centers.ndim != 2 or centers.shape[1] != samples.shape[1]
+            or not len(samples) or not len(centers) or not 0 <= sort_dimension < samples.shape[1]):
+        raise ValueError('Supply nonempty samples and centers with matching coordinates and a valid sort axis')
+    if not np.isfinite(samples).all() or not np.isfinite(centers).all():
+        raise ValueError('Samples and centers must be finite')
 
-    # A collapsed sample range is expanded to its original grid-cell extent.
-    for i, cell in enumerate(occupied_cells):
-        for j, axis_edges in enumerate(edges):
-            if upper[i, j] <= lower[i, j]:
-                lower[i, j] = axis_edges[cell[j]]
-                upper[i, j] = axis_edges[cell[j] + 1]
-
+    # Count samples and shrink occupied cells before testing their volumes.
+    counts, lower, upper = _occupied_cell_bounds(samples, _grid_separators(centers))
     volume = np.prod(upper - lower, axis=1)
-    if not np.isfinite(volume).all() or np.any(volume <= 0):
-        raise ValueError(
-            "Non-positive box volume remains after fallback to grid bounds."
-        )
+    keep = (counts > 1) & (volume > 0) & np.isfinite(volume)
+    counts, lower, upper, volume = counts[keep], lower[keep], upper[keep], volume[keep]
 
     density = counts / (len(samples) * volume)
     if weight_function is None:
@@ -239,180 +232,122 @@ def make_box_trials(
     sort_dimension: int = 0,
     weight_function: WeightFunction | None = None,
 ) -> BoxTrials:
-    """Keep the random grid with the smallest sum of retained box hypervolumes.
+    """Choose the smallest-volume trial that discards less than 0.1% of samples.
 
-    The objective is H = sum_B prod_k(upper_Bk - lower_Bk), evaluated after
-    singleton removal and shrinking. Defaults are five trials in 3D, ten in
-    2D, and one in other dimensions. Ties keep the earliest trial. Trials use
-    fresh center samples from the supplied generator. Only the best boxes and
-    centers are kept, plus one scalar per trial; raw samples are never copied
-    across events. Weights are evaluated only on the winning boxes.
-
-    This objective measures geometric support, not retained probability. A
-    smaller-volume trial may discard more singleton mass; the event-level
-    retained-probability warning still applies to the winning realisation.
+    Draw one fresh set of trials if the first set fails the cutoff.
     """
-    samples = np.asarray(samples)
-    if samples.ndim != 2:
-        raise ValueError('Box trials require a two-dimensional sample array')
+    samples = np.asarray(samples, dtype=np.float64)
+    if samples.ndim != 2 or not len(samples) or not np.isfinite(samples).all():
+        raise ValueError('Box trials require a nonempty, finite sample array')
+    if not 1 <= n_centers <= len(samples):
+        raise ValueError(f'Center count must lie in [1, {len(samples)}]')
+    if not 0 <= sort_dimension < samples.shape[1] or np.any(np.ptp(samples, axis=0) == 0):
+        raise ValueError('Each box coordinate needs a nonzero sample range and a valid sort axis')
     ntrial = {3: 5, 2: 10}.get(samples.shape[1], 1) if ntrial is None else ntrial
     if ntrial < 1:
         raise ValueError('ntrial must be positive')
     rng = np.random.default_rng() if rng is None else rng
-    volumes = np.empty(ntrial)
+    volumes = np.empty(2*ntrial)
     best = None
-    for trial in range(ntrial):
+    least_lost = len(samples)
+    # Run a second full round only when no grid in the first round qualifies.
+    for trial in range(2*ntrial):
+        if trial == ntrial and best is not None:
+            break
         centers = pick_centers(samples, n_centers, rng)
-        boxes = make_boxes(samples, centers, sort_dimension=sort_dimension)
-        volumes[trial] = np.prod(boxes.upper - boxes.lower, axis=1).sum()
-        if best is None or volumes[trial] < volumes[selected]:
-            best, best_centers, selected = boxes, centers, trial
+
+        # Compare occupied-cell counts and volumes without packing each trial.
+        counts, lower, upper = _occupied_cell_bounds(samples, _grid_separators(centers))
+        volume = np.prod(upper - lower, axis=1)
+        keep = (counts > 1) & (volume > 0) & np.isfinite(volume)
+        total_volume = volume[keep].sum()
+        volumes[trial] = total_volume
+        attempts = trial + 1
+        lost = len(samples) - int(counts[keep].sum())
+        least_lost = min(least_lost, lost)
+        if 1000*lost < len(samples) and (best is None or total_volume < best_volume):
+            best = lower[keep], upper[keep], counts[keep] / (len(samples) * volume[keep])
+            best_volume, best_centers, selected = total_volume, centers, trial
+
+    if best is None:
+        raise ValueError(f'No grid with {n_centers} centers discarded less than 0.1% '
+                         f'in two rounds of {ntrial} trials. The best discarded '
+                         f'{least_lost}/{len(samples)} samples')
+    lower, upper, density = best
+    best = BoxSet(lower, upper, density, np.ones(len(density)), sort_dimension)
+    volumes = volumes[:attempts]
     if weight_function is not None:
         centers = best.lower + (best.upper - best.lower) / 2
-        best.weight = np.ascontiguousarray(weight_function(centers), dtype=np.float64)
+        best.weight[:] = weight_function(centers)
     return BoxTrials(best, best_centers, volumes, selected)
 
 
 def make_event_boxes(
     samples: npt.ArrayLike,
-    n_centers: tuple[int, int] = (4, 8),
+    n_centers: tuple[int, int] = DEFAULT_N_CENTERS,
     rng: np.random.Generator | None = None,
     sort_dimensions: tuple[int, int] = (0, 0),
     block_dimensions: tuple[int, int] = (3, 2),
     ntrial: tuple[int, int] | None = None,
 ) -> EventBoxes:
-    """Split two blocks from joint samples into independent box densities.
-
-    Parameters
-    ----------
-    samples:
-        Joint sample array (N, d0+d1); only this event's samples are needed.
-    n_centers:
-        Selected sample counts per block, default (4,8), each at most N. These
-        control grid complexity, not the final occupied box count.
-    rng:
-        NumPy generator; None uses fresh randomness. A shared generator is
-        advanced through first-block trials and then second-block trials.
-    sort_dimensions:
-        Zero-based ordering coordinates local to each block, default (0,0).
-    block_dimensions:
-        Dimensions (d0,d1), default (3,2); positive and sum to the column count.
-    ntrial:
-        Positive trial counts per block, or None for dimension-dependent defaults.
-
-    ``sort_dimensions`` chooses the local ordering coordinate in each block.
-    ``block_dimensions`` controls the split, defaulting to the first three and
-    last two columns. Separate random choices and separators are used per block.
-    ``ntrial`` sets the number of random realisations per block. When omitted,
-    each 3D block uses five trials and each 2D block ten; other dimensions use one.
-    The realisation with the smallest total retained box hypervolume is kept.
-    The product of the two retained box densities is the
-    approximate joint event density; omitted singleton mass is
-    not renormalized. A warning is raised when the discarded event probability
-    exceeds 0.1%.
-    """
+    """Split samples into two independent blocks and choose a grid for each."""
     samples = np.asarray(samples)
     rng = np.random.default_rng() if rng is None else rng
     d0, d1 = block_dimensions
     if samples.ndim != 2 or d0 <= 0 or d1 <= 0 or d0+d1 != samples.shape[1]:
         raise ValueError('Two positive block dimensions must sum to the sample column count')
-    first = samples[:, :d0]
-    second = samples[:, d0:]
+    if len(n_centers) != 2 or len(sort_dimensions) != 2 or (ntrial is not None and len(ntrial) != 2):
+        raise ValueError('Supply one setting for each of the two blocks')
+
+    # Separate random streams keep one block independent of the other trial count.
     trials = (None, None) if ntrial is None else ntrial
-    blocks = tuple(make_box_trials(block, count, trial, rng, axis).boxes
-                   for block, count, trial, axis in
-                   zip((first, second), n_centers, trials, sort_dimensions))
-    retained_probability = blocks[0].retained_probability * blocks[1].retained_probability
-    discarded_probability = 1 - retained_probability
-    if discarded_probability > 0.001 + 1e-12:
-        warnings.warn(f'Event boxes retain {100 * retained_probability:.4f}% of the '
-                      'sample probability (more than 0.1% was discarded)',
-                      RuntimeWarning, stacklevel=2)
-    return EventBoxes(blocks, retained_probability)
+    seeds = rng.integers(0, 2**63, size=2)
+    blocks = tuple(make_box_trials(block, count, trial, np.random.default_rng(seed), axis).boxes
+                   for block, count, trial, seed, axis in
+                   zip((samples[:, :d0], samples[:, d0:]), n_centers, trials, seeds,
+                       sort_dimensions))
+    return EventBoxes(blocks, blocks[0].retained_probability * blocks[1].retained_probability)
 
 
 def save_event_boxes(path: str | Path, event: EventBoxes) -> None:
-    """Save two blocks in one compact binary file directly readable from C++.
-
-    The file starts with 32 bytes: eight ASCII bytes ``BXOV2`` plus three zero
-    bytes, four little-endian uint32 values ``d0, n0, d1, n1``, and one
-    little-endian float64 value ``retained_probability``. Next come
-    ``n0`` rows of ``2*d0+2`` little-endian float64 values, then ``n1`` rows of
-    ``2*d1+2`` values. Each row stores lower bounds, upper bounds, density,
-    and weight in that order. With prior values the magic is ``BXOV3``. Those
-    values follow the two blocks in intrinsic box order. See bo/README.md.
-    """
-    first, second = event.blocks
+    """Save one header and two packed blocks."""
+    meta = dict(blocks=[(b.dimension, b.n_boxes, b.sort_dimension) for b in event.blocks],
+                retained_probability=event.retained_probability, params=event.params,
+                model=event.model, arrival_time=event.arrival_time,
+                unlensed_mass=event.unlensed_mass)
+    header = json.dumps(meta, allow_nan=False, separators=(',', ':')).encode()
     with open(path, 'wb') as output:
-        magic = _MAGIC if event.prior is None else _PRIOR_MAGIC
-        extended = event.likelihood is not None or event.arrival_time is not None
-        if extended:
-            magic = _LIKELIHOOD_MAGIC
-        output.write(_HEADER.pack(magic, first.dimension, first.n_boxes,
-                                  second.dimension, second.n_boxes,
-                                  event.retained_probability))
-        output.write(first.rows().astype('<f8', copy=False).tobytes())
-        output.write(second.rows().astype('<f8', copy=False).tobytes())
-        if event.prior is not None:
-            output.write(event.prior.astype('<f8', copy=False).tobytes())
-        if event.likelihood is not None:
-            output.write(event.likelihood.astype('<f8', copy=False).tobytes())
-        if extended:
-            arrival = np.nan if event.arrival_time is None else event.arrival_time
-            trailer = np.array([event.prior is not None, event.likelihood is not None, arrival],
-                               dtype='<f8')
-            output.write(trailer.tobytes())
+        output.write(_HEADER.pack(_MAGIC, len(header)))
+        output.write(header)
+
+        # The rows are already in sweep order.
+        for block in event.blocks:
+            block.rows().astype('<f8', copy=False).tofile(output)
 
 
-def load_event_boxes(
-    path: str | Path,
-    sort_dimensions: tuple[int, int] = (0, 0),
-) -> EventBoxes:
-    """Read saved boxes and order each block along its supplied local coordinate.
-
-    Ordering metadata is not stored in the binary format; the caller supplies
-    ``sort_dimensions`` when an order other than the first coordinate is needed.
-    """
+def load_event_boxes(path: str | Path) -> EventBoxes:
+    """Read packed rows in their saved sweep order."""
     with open(path, 'rb') as source:
-        header = source.read(_HEADER.size)
-        if len(header) != _HEADER.size:
-            raise ValueError(f'Expected a {_HEADER.size}-byte header, found {len(header)} bytes')
-        magic, d0, n0, d1, n1, retained_probability = _HEADER.unpack(header)
-        if magic not in (_MAGIC, _PRIOR_MAGIC, _LIKELIHOOD_MAGIC):
-            raise ValueError('Not a probability box file')
-        layout = ((d0, n0), (d1, n1))
-        expected_values = sum(n_boxes * (2 * dimension + 2)
-                              for dimension, n_boxes in layout)
-        values = np.frombuffer(source.read(), dtype='<f8')
-        arrival_time = likelihood = None
-        has_likelihood = False
-        has_prior = magic == _PRIOR_MAGIC
-        if magic == _LIKELIHOOD_MAGIC:
-            if len(values) < 3:
-                raise ValueError(f'Missing BXOV4 trailer in {path}')
-            has_prior, has_likelihood, arrival = values[-3:]
-            if has_prior not in (0, 1) or has_likelihood not in (0, 1):
-                raise ValueError(f'Invalid BXOV4 trailer in {path}')
-            arrival_time = float(arrival) if np.isfinite(arrival) else None
-            values = values[:-3]
-        prior_values = n0 * 18 if has_prior else 0
-        likelihood_start = expected_values + prior_values
-        if len(values) != likelihood_start + (n0 if has_likelihood else 0):
-            raise ValueError(f'Unexpected number of box values in {path}')
+        prefix = source.read(_HEADER.size)
+        if len(prefix) != _HEADER.size:
+            raise ValueError(f'Truncated box header in {path}')
+        magic, length = _HEADER.unpack(prefix)
+        if magic != _MAGIC:
+            raise ValueError(f'Unsupported box format in {path}; generate boxes from samples')
+        meta = json.loads(source.read(length))
 
+        if len(meta['blocks']) != 2:
+            raise ValueError(f'Expected two blocks in {path}')
         blocks = []
-        prior = None
-        start = 0
-        for block_index, (dimension, n_boxes) in enumerate(layout):
-            n_values = n_boxes * (2 * dimension + 2)
-            rows = values[start:start + n_values].reshape(n_boxes, 2 * dimension + 2)
-            if block_index == 0 and (has_prior or has_likelihood):
-                order = np.argsort(rows[:, sort_dimensions[0]], kind='stable')
-                if has_prior:
-                    prior = values[expected_values:likelihood_start].reshape(n0, 2, 9)[order]
-                if has_likelihood:
-                    likelihood = values[likelihood_start:][order]
-            blocks.append(BoxSet(rows[:, :dimension], rows[:, dimension:2*dimension],
-                                 rows[:, -2], rows[:, -1], sort_dimensions[block_index]))
-            start += n_values
-    return EventBoxes((blocks[0], blocks[1]), retained_probability, prior, likelihood, arrival_time)
+        for d, n, axis in meta['blocks']:
+            if d < 1 or n < 0:
+                raise ValueError(f'Invalid box block dimensions in {path}')
+            rows = np.fromfile(source, dtype='<f8', count=n * (2*d + 2)).reshape(n, 2*d + 2)
+            blocks.append(BoxSet(rows, sort_dimension=axis))
+        if source.read(1):
+            raise ValueError(f'Unexpected data after box rows in {path}')
+    params = tuple(meta['params']) if meta['params'] is not None else None
+    if params is not None and len(params) != sum(b.dimension for b in blocks):
+        raise ValueError(f'Coordinate names do not match the block dimensions in {path}')
+    return EventBoxes(tuple(blocks), meta['retained_probability'], meta['unlensed_mass'],
+                      meta['arrival_time'], params, meta['model'])
